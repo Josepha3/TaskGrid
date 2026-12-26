@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# End-to-end check of a running stack (after `make up`).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ -f .env ] && { set -a; . ./.env; set +a; }
+base="http://127.0.0.1:${API_PORT:-8080}"
+body='{"type":"example_task","payload":{"message":"Hello TaskGrid"},"priority":5,"max_attempts":3}'
+
+check() { # expected_status description curl_args...
+  local want=$1 what=$2; shift 2
+  local got
+  got=$(curl -sS -m 10 -o /tmp/taskgrid-verify.json -w '%{http_code}' "$@")
+  if [ "$got" != "$want" ]; then
+    echo "FAIL $what: got $got, want $want"; cat /tmp/taskgrid-verify.json; exit 1
+  fi
+  echo "ok   $what ($got)"
+}
+post=(-X POST "$base/api/v1/jobs" -H 'Content-Type: application/json')
+key="verify-$(date +%s)-$$"
+
+check 200 "liveness" "$base/health/live"
+check 200 "readiness" "$base/health/ready"
+check 201 "create" "${post[@]}" -H "Idempotency-Key: $key" -d "$body"
+id=$(sed -E 's/^\{"id":"([^"]+)".*/\1/' /tmp/taskgrid-verify.json)
+check 200 "idempotent replay" "${post[@]}" -H "Idempotency-Key: $key" -d "$body"
+check 409 "idempotency conflict" "${post[@]}" -H "Idempotency-Key: $key" -d '{"type":"other","payload":{}}'
+check 400 "malformed JSON" "${post[@]}" -d '{'
+check 200 "get" "$base/api/v1/jobs/$id"
+check 200 "list" "$base/api/v1/jobs?status=queued&type=example_task&limit=5"
+check 200 "cancel" -X POST "$base/api/v1/jobs/$id/cancel"
+check 409 "cancel again" -X POST "$base/api/v1/jobs/$id/cancel"
+echo "all checks passed"

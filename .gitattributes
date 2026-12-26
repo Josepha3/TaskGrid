@@ -1,0 +1,3 @@
+# Keep LF endings even when edited from Windows: scripts break with CRLF, and
+# migration checksums are computed over the exact bytes.
+* text=auto eol=lf

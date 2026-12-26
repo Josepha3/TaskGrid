@@ -1,0 +1,219 @@
+// Package api exposes the HTTP interface. It keeps no state between requests.
+package api
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/Josepha3/TaskGrid/internal/jobs"
+)
+
+// Store is the persistence the API needs.
+type Store interface {
+	Create(ctx context.Context, n jobs.NewJob, key string) (jobs.Job, bool, error)
+	Get(ctx context.Context, id string) (jobs.Job, error)
+	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, *jobs.Cursor, error)
+	Cancel(ctx context.Context, id string) (jobs.Job, error)
+	Ready(ctx context.Context) error
+}
+
+// Options configures the handler. RedisPing may be nil.
+type Options struct {
+	Store            Store
+	RedisPing        func(context.Context) error
+	Logger           *slog.Logger
+	MaxBodyBytes     int64
+	RequestTimeout   time.Duration
+	ReadinessTimeout time.Duration
+}
+
+type server struct{ Options }
+
+// New returns the HTTP handler.
+func New(o Options) http.Handler {
+	s := &server{o}
+	mux := http.NewServeMux()
+
+	// The method-less fallbacks turn the mux's plain-text 405 into JSON.
+	route := func(path string, methods map[string]http.HandlerFunc, allow string) {
+		for m, h := range methods {
+			mux.HandleFunc(m+" "+path, h)
+		}
+		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Allow", allow)
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed", nil)
+		})
+	}
+	route("/api/v1/jobs", map[string]http.HandlerFunc{"POST": s.create, "GET": s.list}, "GET, HEAD, POST")
+	route("/api/v1/jobs/{id}", map[string]http.HandlerFunc{"GET": s.get}, "GET, HEAD")
+	route("/api/v1/jobs/{id}/cancel", map[string]http.HandlerFunc{"POST": s.cancel}, "POST")
+	route("/health/live", map[string]http.HandlerFunc{"GET": s.live}, "GET, HEAD")
+	route("/health/ready", map[string]http.HandlerFunc{"GET": s.ready}, "GET, HEAD")
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", "resource not found", nil)
+	})
+	return s.middleware(mux)
+}
+
+func (s *server) create(w http.ResponseWriter, r *http.Request) {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json", nil)
+		return
+	}
+	var key string
+	if values := r.Header.Values("Idempotency-Key"); len(values) > 0 {
+		if len(values) != 1 || !jobs.ValidIdempotencyKey(values[0]) {
+			writeError(w, http.StatusBadRequest, "invalid_idempotency_key",
+				"Idempotency-Key must be a single header of 1-255 printable ASCII characters", nil)
+			return
+		}
+		key = values[0]
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.MaxBodyBytes))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body is too large", nil)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_body", "could not read request body", nil)
+		return
+	}
+	n, err := jobs.ParseNewJob(body)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	job, created, err := s.Store.Create(r.Context(), n, key)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	w.Header().Set("Location", "/api/v1/jobs/"+job.ID)
+	status := http.StatusCreated
+	if !created {
+		status = http.StatusOK
+		w.Header().Set("Idempotency-Replayed", "true")
+	}
+	writeJSON(w, status, job)
+}
+
+func (s *server) get(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	job, err := s.Store.Get(r.Context(), id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+type listResponse struct {
+	Jobs       []jobs.Job `json:"jobs"`
+	NextCursor *string    `json:"next_cursor"`
+}
+
+func (s *server) list(w http.ResponseWriter, r *http.Request) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_query", "malformed query string", nil)
+		return
+	}
+	f, err := jobs.ParseListFilter(q)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	items, next, err := s.Store.List(r.Context(), f)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	resp := listResponse{Jobs: items}
+	if resp.Jobs == nil {
+		resp.Jobs = []jobs.Job{}
+	}
+	if next != nil {
+		c := next.Encode()
+		resp.NextCursor = &c
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	job, err := s.Store.Cancel(r.Context(), id)
+	if errors.Is(err, jobs.ErrNotCancellable) {
+		writeError(w, http.StatusConflict, "job_not_cancellable",
+			"only queued jobs can be cancelled; current status is "+string(job.Status), nil)
+		return
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func pathID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := r.PathValue("id")
+	if !jobs.ValidID(id) {
+		writeError(w, http.StatusBadRequest, "invalid_job_id", "job id must be a UUID", nil)
+		return "", false
+	}
+	return id, true
+}
+
+func (s *server) live(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type readiness struct {
+	Status string            `json:"status"`
+	Checks map[string]string `json:"checks"`
+}
+
+// ready fails only for PostgreSQL. Redis is reported for visibility but is not
+// required in Phase 1.
+func (s *server) ready(w http.ResponseWriter, r *http.Request) {
+	resp := readiness{Status: "ok", Checks: map[string]string{"postgres": "ok"}}
+	status := http.StatusOK
+
+	redisResult := make(chan string, 1)
+	if s.RedisPing != nil {
+		go func() {
+			ctx, cancel := context.WithTimeout(r.Context(), s.ReadinessTimeout)
+			defer cancel()
+			if s.RedisPing(ctx) != nil {
+				redisResult <- "unavailable (not required)"
+				return
+			}
+			redisResult <- "ok"
+		}()
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), s.ReadinessTimeout)
+	defer cancel()
+	if err := s.Store.Ready(ctx); err != nil {
+		s.Logger.Warn("readiness check failed", "dependency", "postgres", "error", err)
+		resp.Status, resp.Checks["postgres"] = "unavailable", "unavailable"
+		status = http.StatusServiceUnavailable
+	}
+	if s.RedisPing != nil {
+		resp.Checks["redis"] = <-redisResult
+	}
+	writeJSON(w, status, resp)
+}
