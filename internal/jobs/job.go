@@ -11,8 +11,8 @@ import (
 // Status is a job lifecycle state.
 type Status string
 
-// All states the schema permits. In Phase 1 only queued and cancelled are
-// ever written; the others are reserved for later phases.
+// All states the schema permits. retrying and dead_lettered are reserved for
+// later phases and are never written.
 const (
 	StatusQueued       Status = "queued"
 	StatusRunning      Status = "running"
@@ -34,9 +34,28 @@ func (s Status) Valid() bool {
 }
 
 // CanTransition reports whether the running system supports from -> to.
-// Phase 1 supports exactly one transition.
 func CanTransition(from, to Status) bool {
-	return from == StatusQueued && to == StatusCancelled
+	switch from {
+	case StatusQueued:
+		return to == StatusRunning || to == StatusCancelled
+	case StatusRunning:
+		return to == StatusSucceeded || to == StatusFailed
+	}
+	return false
+}
+
+// Claim is a job owned by one worker. ClaimID is the ownership token and is
+// deliberately not part of the API representation.
+type Claim struct {
+	Job     Job
+	ClaimID string
+}
+
+// Outcome is the terminal result of one execution.
+type Outcome struct {
+	Status Status
+	Result json.RawMessage // only when succeeded
+	Error  string          // only when failed; already sanitised
 }
 
 // Job is the durable job record as returned by the API.
@@ -55,6 +74,9 @@ type Job struct {
 	CompletedAt    *time.Time      `json:"completed_at"`
 	LastError      *string         `json:"last_error"`
 	IdempotencyKey *string         `json:"idempotency_key"`
+	WorkerID       *string         `json:"worker_id"`
+	// Result is omitted from list responses.
+	Result json.RawMessage `json:"result"`
 }
 
 // Domain errors returned by storage.
@@ -64,4 +86,5 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency key reused with a different request")
 	ErrInvalidData         = errors.New("data rejected by the database")
 	ErrUnavailable         = errors.New("database unavailable")
+	ErrClaimLost           = errors.New("job is no longer owned by this claim")
 )

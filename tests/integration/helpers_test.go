@@ -32,6 +32,18 @@ import (
 // newSchema returns a database URL bound to a fresh, migrated schema.
 func newSchema(t *testing.T) string {
 	t.Helper()
+	dbURL := emptySchema(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := storage.Migrate(ctx, dbURL, migrations.FS); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return dbURL
+}
+
+// emptySchema returns a database URL bound to a fresh schema with no tables.
+func emptySchema(t *testing.T) string {
+	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Fatal("TEST_DATABASE_URL is required; run `make test-integration`")
@@ -67,9 +79,6 @@ func newSchema(t *testing.T) string {
 	q := u.Query()
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
-	if _, err := storage.Migrate(ctx, u.String(), migrations.FS); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	return u.String()
 }
 

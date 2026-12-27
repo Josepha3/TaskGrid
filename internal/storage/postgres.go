@@ -76,13 +76,20 @@ func (s *Store) Ready(ctx context.Context) error {
 }
 
 const columns = `id::text, type, payload, status, priority, attempt_count, max_attempts,
-	scheduled_at, created_at, updated_at, started_at, completed_at, last_error, idempotency_key`
+	scheduled_at, created_at, updated_at, started_at, completed_at, last_error, idempotency_key,
+	worker_id, result`
+
+// listColumns leaves results out so that a page stays small.
+const listColumns = `id::text, type, payload, status, priority, attempt_count, max_attempts,
+	scheduled_at, created_at, updated_at, started_at, completed_at, last_error, idempotency_key,
+	worker_id, NULL::jsonb`
 
 func scanJob(row pgx.Row, extra ...any) (jobs.Job, error) {
 	var j jobs.Job
 	dest := []any{
 		&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.AttemptCount, &j.MaxAttempts,
 		&j.ScheduledAt, &j.CreatedAt, &j.UpdatedAt, &j.StartedAt, &j.CompletedAt, &j.LastError, &j.IdempotencyKey,
+		&j.WorkerID, &j.Result,
 	}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return jobs.Job{}, err
@@ -107,11 +114,11 @@ func (s *Store) Create(ctx context.Context, n jobs.NewJob, key string) (job jobs
 	}
 
 	job, err = scanJob(s.pool.QueryRow(ctx, `
-		INSERT INTO jobs (type, payload, priority, max_attempts, idempotency_key, request_hash)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO jobs (type, payload, priority, max_attempts, idempotency_key, request_hash, scheduled_at)
+		VALUES ($1, $2, $3, $4, $5, $6, GREATEST(COALESCE($7::timestamptz, now()), now()))
 		ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING `+columns,
-		n.Type, string(n.Payload), n.Priority, n.MaxAttempts, keyArg, hash))
+		n.Type, string(n.Payload), n.Priority, n.MaxAttempts, keyArg, hash, n.ScheduledAt))
 	if err == nil {
 		return job, true, nil
 	}
@@ -162,7 +169,7 @@ func (s *Store) List(ctx context.Context, f jobs.ListFilter) (items []jobs.Job, 
 	if f.After != nil {
 		where = append(where, "(created_at, id) < ("+arg(f.After.CreatedAt)+", "+arg(f.After.ID)+"::uuid)")
 	}
-	q := "SELECT " + columns + " FROM jobs"
+	q := "SELECT " + listColumns + " FROM jobs"
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -221,7 +228,8 @@ func classify(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		switch {
-		case strings.HasPrefix(pgErr.Code, "22"): // data exception, e.g. numeric overflow
+		case strings.HasPrefix(pgErr.Code, "22"), // data exception, e.g. numeric overflow
+			strings.HasPrefix(pgErr.Code, "54"): // program limit, e.g. nesting too deep
 			return fmt.Errorf("%w: %w", jobs.ErrInvalidData, err)
 		case strings.HasPrefix(pgErr.Code, "08"), // connection
 			strings.HasPrefix(pgErr.Code, "53"), // insufficient resources

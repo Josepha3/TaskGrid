@@ -1,13 +1,27 @@
 SHELL := /bin/bash
 GOLANGCI_LINT_VERSION := v2.14.0
+WORKERS ?= 1
 
-.PHONY: env up down migrate test test-integration test-race lint build logs verify tools
+.PHONY: env up down migrate test test-integration test-race lint build logs verify tools scale worker-logs bench vuln
 
 env:
 	@./scripts/init-env.sh
 
 up: env
-	docker compose up -d --build --wait api
+	docker compose up -d --build --wait --scale worker=$(WORKERS) api worker
+
+scale: env
+	docker compose up -d --wait --no-recreate --scale worker=$(WORKERS) worker
+
+worker-logs: env
+	docker compose logs -f --tail=100 worker
+
+# Stop application workers first: docker compose stop worker
+bench:
+	./scripts/bench.sh
+
+vuln:
+	govulncheck ./...
 
 # Keeps the database volume. `docker compose down -v` also deletes the data.
 down: env
@@ -30,7 +44,7 @@ lint:
 	golangci-lint run --build-tags integration ./...
 
 build:
-	CGO_ENABLED=0 go build -trimpath -o bin/api ./cmd/api
+	CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/api ./cmd/worker
 
 logs: env
 	docker compose logs -f --tail=100

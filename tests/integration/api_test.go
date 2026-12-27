@@ -129,7 +129,11 @@ func TestCancelNonQueuedStates(t *testing.T) {
 	for _, status := range []jobs.Status{jobs.StatusRunning, jobs.StatusSucceeded, jobs.StatusFailed, jobs.StatusRetrying, jobs.StatusDeadLettered} {
 		id := e.create(submission).ID
 		// No API produces these states yet, so set them directly.
-		e.sql("UPDATE jobs SET status = $1 WHERE id = $2", string(status), id)
+		// The extra columns satisfy the lifecycle constraints added in 0002.
+		e.sql(`UPDATE jobs SET status = $1, claim_id = gen_random_uuid(), worker_id = 'test',
+			started_at = now(), last_error = 'x',
+			completed_at = CASE WHEN $1 IN ('succeeded','failed') THEN now() END
+			WHERE id = $2`, string(status), id)
 		e.expect(e.do("POST", "/api/v1/jobs/"+id+"/cancel", "", nil), 409)
 		if got := e.job(e.do("GET", "/api/v1/jobs/"+id, "", nil)).Status; got != status {
 			t.Errorf("status changed from %s to %s", status, got)

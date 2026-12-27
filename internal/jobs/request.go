@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -39,6 +40,8 @@ type NewJob struct {
 	Payload     json.RawMessage // canonical: sorted keys, no insignificant space
 	Priority    int
 	MaxAttempts int
+	// ScheduledAt is the earliest execution time; nil means immediately.
+	ScheduledAt *time.Time
 }
 
 // ErrMalformedJSON means the body is not exactly one JSON object.
@@ -85,7 +88,7 @@ func ParseNewJob(body []byte) (NewJob, error) {
 
 	for name := range raw {
 		switch name {
-		case "type", "payload", "priority", "max_attempts":
+		case "type", "payload", "priority", "max_attempts", "scheduled_at":
 		default:
 			add(name, "unknown field")
 		}
@@ -107,6 +110,18 @@ func ParseNewJob(body []byte) (NewJob, error) {
 
 	n.Priority = intField(raw, "priority", DefaultPriority, MinPriority, MaxPriority, add)
 	n.MaxAttempts = intField(raw, "max_attempts", DefaultMaxAttempts, MinMaxAttempts, MaxMaxAttempts, add)
+
+	if v, ok := raw["scheduled_at"]; ok {
+		var s *string
+		if json.Unmarshal(v, &s) != nil || s == nil {
+			add("scheduled_at", "must be an RFC 3339 timestamp")
+		} else if t, err := time.Parse(time.RFC3339, *s); err != nil || t.UTC().Year() < 1970 || t.UTC().Year() > 9999 {
+			add("scheduled_at", "must be an RFC 3339 timestamp between the years 1970 and 9999")
+		} else {
+			t = t.UTC().Truncate(time.Microsecond)
+			n.ScheduledAt = &t
+		}
+	}
 
 	if len(errs) > 0 {
 		slices.SortFunc(errs, func(a, b FieldError) int { return strings.Compare(a.Field, b.Field) })
@@ -194,6 +209,23 @@ func checkValue(v any, depth int, exponents *int) error {
 	return nil
 }
 
+// CheckResult applies the payload's storage limits to a handler result, which
+// may be any JSON value. jsonb can expand or reject values that are small on
+// the wire.
+func CheckResult(raw json.RawMessage) error {
+	if !json.Valid(raw) {
+		return errors.New("is not valid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return errors.New("is not valid JSON")
+	}
+	exponents := 0
+	return checkValue(v, 1, &exponents)
+}
+
 // Fingerprint identifies the meaning of a request for idempotency comparison.
 // Defaults are applied first, so omitting a field equals sending its default.
 // The leading version tag allows the scheme to change later.
@@ -203,6 +235,10 @@ func (n NewJob) Fingerprint() []byte {
 	// is unambiguous.
 	_, _ = fmt.Fprintf(h, "v1\x00%s\x00%d\x00%d\x00", n.Type, n.Priority, n.MaxAttempts)
 	h.Write(n.Payload)
+	// Added only when present, so keys stored by Phase 1 still match.
+	if n.ScheduledAt != nil {
+		_, _ = fmt.Fprintf(h, "\x00scheduled_at=%d", n.ScheduledAt.UnixMicro())
+	}
 	return h.Sum(nil)
 }
 

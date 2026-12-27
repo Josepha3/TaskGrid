@@ -13,7 +13,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/init-env.sh}
       POSTGRES_DB: ${POSTGRES_DB:-taskgrid}
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -66,6 +66,37 @@ services:
       timeout: 5s
       retries: 10
     stop_grace_period: 15s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # No container_name or published ports, so it can be scaled:
+  #   docker compose up -d --scale worker=4
+  worker:
+    build: .
+    image: taskgrid-api:dev
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-taskgrid}:${POSTGRES_PASSWORD:?run scripts/init-env.sh}@postgres:5432/${POSTGRES_DB:-taskgrid}?sslmode=disable
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-500ms}
+      WORKER_JOB_TIMEOUT: ${WORKER_JOB_TIMEOUT:-30s}
+      WORKER_SHUTDOWN_TIMEOUT: ${WORKER_SHUTDOWN_TIMEOUT:-20s}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Database reachable and migrated; it does not prove the loops progress.
+      test: ["CMD", "/usr/local/bin/worker", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Must exceed WORKER_SHUTDOWN_TIMEOUT plus 5s to save outcomes.
+    stop_grace_period: 35s
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

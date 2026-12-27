@@ -4,7 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f .env ] && { set -a; . ./.env; set +a; }
 base="http://127.0.0.1:${API_PORT:-8080}"
-body='{"type":"example_task","payload":{"message":"Hello TaskGrid"},"priority":5,"max_attempts":3}'
+# Scheduled far ahead so that running workers cannot claim it before the
+# cancellation checks.
+body='{"type":"example_task","payload":{"message":"Hello TaskGrid"},"priority":5,"max_attempts":3,"scheduled_at":"2100-01-01T00:00:00Z"}'
 
 check() { # expected_status description curl_args...
   local want=$1 what=$2; shift 2
@@ -29,4 +31,21 @@ check 200 "get" "$base/api/v1/jobs/$id"
 check 200 "list" "$base/api/v1/jobs?status=queued&type=example_task&limit=5"
 check 200 "cancel" -X POST "$base/api/v1/jobs/$id/cancel"
 check 409 "cancel again" -X POST "$base/api/v1/jobs/$id/cancel"
+
+# Worker checks. They need at least one running worker.
+job_id() { sed -E 's/^\{"id":"([^"]+)".*/\1/' /tmp/taskgrid-verify.json; }
+await_status() { # id status description
+  for _ in $(seq 1 100); do
+    check 200 "$3 (poll)" "$base/api/v1/jobs/$1" >/dev/null
+    if grep -q "\"status\":\"$2\"" /tmp/taskgrid-verify.json; then echo "ok   $3"; return; fi
+    sleep 0.2
+  done
+  echo "FAIL $3: not $2 after 20s"; cat /tmp/taskgrid-verify.json
+  echo "are workers running? try: docker compose ps worker"; exit 1
+}
+check 201 "submit echo" "${post[@]}" -d '{"type":"echo","payload":{"hello":"worker"}}'
+await_status "$(job_id)" succeeded "echo succeeds"
+grep -q '"result":{"hello":"worker"}' /tmp/taskgrid-verify.json || { echo "FAIL echo result"; exit 1; }
+check 201 "submit fail" "${post[@]}" -d '{"type":"fail","payload":{}}'
+await_status "$(job_id)" failed "fail job fails"
 echo "all checks passed"

@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"net/url"
 	"slices"
@@ -110,7 +111,10 @@ func TestTransitions(t *testing.T) {
 	all := []Status{StatusQueued, StatusRunning, StatusSucceeded, StatusFailed, StatusRetrying, StatusCancelled, StatusDeadLettered}
 	for _, from := range all {
 		for _, to := range all {
-			want := from == StatusQueued && to == StatusCancelled
+			want := map[[2]Status]bool{
+				{StatusQueued, StatusRunning}: true, {StatusQueued, StatusCancelled}: true,
+				{StatusRunning, StatusSucceeded}: true, {StatusRunning, StatusFailed}: true,
+			}[[2]Status{from, to}]
 			if got := CanTransition(from, to); got != want {
 				t.Errorf("%s -> %s = %v, want %v", from, to, got, want)
 			}
@@ -158,5 +162,36 @@ func TestIdempotencyKeyValidation(t *testing.T) {
 		if ValidIdempotencyKey(k) != want {
 			t.Errorf("%q: want %v", k, want)
 		}
+	}
+}
+
+func TestScheduledAt(t *testing.T) {
+	parse := func(extra string) (NewJob, error) {
+		return ParseNewJob([]byte(`{"type":"t","payload":{}` + extra + `}`))
+	}
+	n, err := parse(`,"scheduled_at":"2030-01-02T03:04:05+02:00"`)
+	if err != nil || n.ScheduledAt == nil || n.ScheduledAt.Format(time.RFC3339) != "2030-01-02T01:04:05Z" {
+		t.Fatalf("%+v %v", n, err)
+	}
+	plain, _ := parse("")
+	if plain.ScheduledAt != nil || bytes.Equal(plain.Fingerprint(), n.Fingerprint()) {
+		t.Error("scheduled_at must be part of the fingerprint only when present")
+	}
+	for _, bad := range []string{`null`, `5`, `"tomorrow"`, `"1969-01-01T00:00:00Z"`} {
+		if _, err := parse(`,"scheduled_at":` + bad); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
+// Keys stored by Phase 1 must still match after the upgrade.
+func TestFingerprintUnchangedFromPhase1(t *testing.T) {
+	n, err := ParseNewJob([]byte(`{"type":"t","payload":{"a":1}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := sha256.Sum256([]byte("v1\x00t\x005\x003\x00{\"a\":1}"))
+	if !bytes.Equal(n.Fingerprint(), want[:]) {
+		t.Error("fingerprint changed")
 	}
 }

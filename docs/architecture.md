@@ -6,13 +6,18 @@ Sections are marked **Implemented** or **Planned**. Planned means no code exists
 
 ```text
 client -> API (stateless, N replicas) -> PostgreSQL (source of truth)
-                      |
-                      +-- ping only --> Redis (unused until dispatch)
+                      |                          ^
+                      +-- ping only --> Redis    |
+                                         workers (N processes x M slots)
 ```
 
 | Package | Responsibility |
 |---|---|
 | `cmd/api` | wiring, `migrate` and `healthcheck` subcommands, shutdown |
+| `cmd/worker` | worker wiring, signals, `healthcheck` |
+| `cmd/bench` | throughput benchmark |
+| `internal/worker` | claim loop, concurrency, timeouts, outcomes, shutdown |
+| `internal/handlers` | registry and built-in handlers |
 | `internal/api` | routing, limits, error mapping, health |
 | `internal/jobs` | states, validation, fingerprint, cursor; no I/O |
 | `internal/storage` | SQL, error classification, migrations |
@@ -20,35 +25,109 @@ client -> API (stateless, N replicas) -> PostgreSQL (source of truth)
 
 The API holds no state between requests, so replicas need no coordination.
 
-## Job lifecycle
+## Workers (Implemented)
 
-**Implemented:**
+A process starts exactly `WORKER_CONCURRENCY` goroutines. Each loops: claim one
+job, run it, record the outcome. There is no internal queue, so a job is only
+claimed when a goroutine is free to run it, and no goroutines are created per
+job. An empty queue means a randomised wait; database errors mean exponential
+backoff from the poll interval to 15 s. The worker ID is host, PID and a random
+suffix.
 
-```text
-(submit) -> queued -> cancelled
+The registry is a map filled at startup. Handlers get a context and the raw
+payload and validate it themselves. Panics on the handler's goroutine are
+recovered. Timeouts work by cancelling the context. There is deliberately no
+wrapper that gives up on a running handler, since it would keep running and
+could overlap with later work.
+
+Results get the same nesting, number and NUL limits as payloads, plus a 2 MiB
+cap, before they are stored.
+
+A handler that returns success after its deadline is recorded as `succeeded`,
+because the work happened.
+
+## Job claiming (Implemented)
+
+```sql
+UPDATE jobs SET status = 'running', attempt_count = attempt_count + 1,
+       claim_id = gen_random_uuid(), worker_id = $1, ...
+WHERE id = (SELECT id FROM jobs
+            WHERE status = 'queued' AND scheduled_at <= now() AND attempt_count < max_attempts
+            ORDER BY priority DESC, scheduled_at, created_at, id
+            LIMIT 1 FOR UPDATE SKIP LOCKED)
+RETURNING ...
 ```
 
-No other transition can be triggered. The schema also accepts `running`,
-`succeeded`, `failed`, `retrying` and `dead_lettered`.
+**Why two workers cannot claim the same job.** `FOR UPDATE` takes a row lock
+held until commit. Another claimer that meets the locked row skips it
+(`SKIP LOCKED`) and takes the next one, without waiting. A claimer that reaches
+the row after the commit sees, under READ COMMITTED, that the latest version no
+longer has `status = 'queued'` and passes over it. Cancellation competes for
+the same row lock with its own `status = 'queued'` condition, so exactly one of
+cancel and claim succeeds.
 
-**Planned** (to be confirmed when workers are designed):
+Ordering is priority, then due time, then creation time, then id. With
+concurrent claimers this is the order of claiming, not of completion, and a
+skipped locked row can momentarily let a later job start first.
 
-| From | To |
+**Index.** `jobs_claim_idx (priority DESC, scheduled_at, created_at, id) WHERE
+status = 'queued'` matches the ORDER BY, so no sort is needed, and it excludes
+finished history. Measured with 200,000 finished and 10,000 queued jobs:
+
+```text
+Limit -> LockRows -> Index Scan using jobs_claim_idx
+  Index Cond: (scheduled_at <= now())
+  Buffers: shared hit=4        Execution Time (whole claim): 0.23 ms
+```
+
+`scheduled_at` is the second column, so it filters inside the scan but cannot
+skip a priority band of future jobs. Index bloat from rows leaving the queue is
+reclaimed by autovacuum.
+
+## Job lifecycle
+
+```text
+queued -> running -> succeeded
+                  -> failed
+queued -> cancelled
+```
+
+**Planned:** `retrying` and `dead_lettered` exist in the schema and are never
+written. Cancelling a running job is not supported (409).
+
+## Failure semantics
+
+A claim commits before the handler starts and no transaction is open while it
+runs. The completion update requires the same `claim_id` and
+`status = 'running'`, so a stale or foreign writer changes nothing. Saving is
+retried with backoff while the database is unavailable, and repeating a save
+that already succeeded is harmless.
+
+On SIGTERM the worker stops claiming, waits `WORKER_SHUTDOWN_TIMEOUT`, cancels
+the remaining handlers (recorded as `failed`, "interrupted by worker
+shutdown"), and allows 5 s more to save outcomes before exiting with an error.
+A second signal kills the process. Nothing is ever requeued.
+
+| Event | Result |
 |---|---|
-| queued | running |
-| running | succeeded, failed, retrying |
-| retrying | running, cancelled |
-| failed | dead_lettered |
+| Process killed or crashes mid-job | job stays `running` |
+| Database lost mid-job | outcome saved on reconnect, or job stays `running` if the worker stops first |
+| Reply to a claim lost | job may be `running` with nobody executing it |
+| Side effect done, outcome not saved | the work happened but the job does not show it |
 
-Open questions for later: whether `failed` is terminal or a step before
-dead-lettering, and how to cancel a running job (cooperatively).
-
-`jobs.CanTransition` states the Phase 1 rule; `Store.Cancel` enforces it in SQL.
+**TaskGrid does not offer exactly-once execution.** Claims prevent two workers
+claiming one queued job, nothing more. Error text stored for a job comes only
+from fixed messages or `handlers.Error`; other error and panic values are not
+persisted or logged, because they may contain payload data.
 
 ## Database schema (Implemented)
 
-One table, `jobs`, in `migrations/0001_create_jobs.sql`, plus
-`schema_migrations`. CHECK constraints enforce the status set, priority and
+One table, `jobs`, plus `schema_migrations`. `0001` creates it. `0002` adds
+`claim_id`, `worker_id`, `result`, the claim index, and constraints: running
+jobs have an owner and start time, queued jobs have no claim, finished jobs have
+a completion time, failed jobs have an error of at most 1,000 characters, and
+only succeeded jobs have a result. It is additive, so Phase 1 rows and volumes
+upgrade in place. Stop old API replicas before relying on the new fields. CHECK constraints enforce the status set, priority and
 attempt ranges, an object payload, key and hash being present together, and
 completion timestamps for queued and cancelled jobs.
 
@@ -59,13 +138,13 @@ completion timestamps for queued and cancelled jobs.
 | `(status, created_at DESC, id DESC)` | status filter |
 | `(type, created_at DESC, id DESC)` | type filter |
 
-A dispatch index on `(priority, scheduled_at)` is left to the phase that has a
-query to use it. `updated_at` is set by application SQL, not a trigger.
+`updated_at` is set by application SQL, not a trigger.
 
 ## Idempotency (Implemented)
 
 1. Validate, apply defaults, and re-encode the payload with sorted keys.
-2. Hash version, type, priority, max_attempts and payload (SHA-256).
+2. Hash version, type, priority, max_attempts and payload, plus scheduled_at
+   when given (SHA-256). Keys stored by Phase 1 still match.
 3. `INSERT ... ON CONFLICT DO NOTHING RETURNING`.
 4. No row means the key exists: read it and compare hashes. Equal returns the
    original job (200); different returns 409.
@@ -86,10 +165,11 @@ request that omits that field.
 | Create | single autocommit `INSERT`; a replay adds a separate `SELECT` |
 | Cancel | single `UPDATE ... WHERE id AND status = 'queued'`; a follow-up read only explains a failure |
 | Get, list | single `SELECT` |
+| Claim | single `UPDATE` with a locking sub-select, committed before execution |
+| Finish | single conditional `UPDATE` |
 | Migrate | one transaction for all pending files, under an advisory lock |
 
-A multi-statement transaction would add nothing to the single-row writes. Later
-phases will need them, for example to claim with `FOR UPDATE SKIP LOCKED`.
+A multi-statement transaction would add nothing to these single-row writes.
 
 The API responds 201 only after PostgreSQL has committed. Durability assumes the
 default `synchronous_commit` and `fsync`, and one server with one volume. There
@@ -121,21 +201,12 @@ PostgreSQL holds all job state (**Implemented**). Redis will carry dispatch
 signals and coordination hints (**Planned**). Anything in Redis must be
 rebuildable from PostgreSQL, and losing it must not lose an accepted job.
 
-## Future workers (Planned)
+## Crash recovery and dispatch (Planned)
 
-Independent processes that claim eligible jobs in PostgreSQL, hold a
-time-limited lease renewed by heartbeats, and record the outcome. A recovery
-loop returns jobs with expired leases. Each claim will need a fencing token so
-that a stalled worker cannot overwrite a newer attempt. Redis notifications may
-reduce latency, with polling as the fallback. A transactional outbox is one
-option for publishing to Redis without a dual-write gap.
-
-## Delivery guarantees
-
-Phase 1 delivers nothing, because nothing executes. Planned execution will be
-**at least once**: a worker can finish a side effect and die before recording
-it. Handlers must be idempotent. **TaskGrid does not offer exactly-once
-execution.** The submission key only deduplicates job creation.
+A time-limited lease renewed by heartbeats, with a recovery loop for expired
+ones. `claim_id` can serve as the fencing token. Execution will then be **at
+least once**, so handlers must be idempotent. Redis notifications may later
+reduce polling latency, with polling as the fallback.
 
 ## Decisions and trade-offs
 
@@ -149,4 +220,6 @@ execution.** The submission key only deduplicates job creation.
 | Separate `migrate` step | replicas do not race to change schema on start | one more step to run |
 | Standard library router | fewer dependencies | manual 404/405 handling |
 | Redis excluded from submission | no dual write | dispatch must be designed later |
+| Polling with `SKIP LOCKED` | no second system to keep consistent | idle queries and latency |
+| One claim per free slot | no jobs stranded in a local buffer | one round trip per job |
 | IDs from `gen_random_uuid()` | no UUID library | random index locality |
