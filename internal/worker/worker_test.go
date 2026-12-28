@@ -27,10 +27,15 @@ type fakeStore struct {
 	claimErr  error
 	finishErr []error // returned in order before succeeding
 	renewErr  error
+	hang      bool // database calls block until their deadline
 	revoked   bool
 }
 
-func (f *fakeStore) Renew(_ context.Context, ids []string, _ time.Duration) ([]string, error) {
+func (f *fakeStore) Renew(ctx context.Context, ids []string, _ time.Duration) ([]string, error) {
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.renewErr != nil {
@@ -295,6 +300,29 @@ func TestLostLeaseCancelsHandler(t *testing.T) {
 		_ = stop()
 		if got := f.done()[0]; got.Kind != jobs.FailureLeaseExpired {
 			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// Even with renewal hanging, the handler is cancelled before the lease expires.
+func TestHandlerCancelledBeforeLeaseExpiry(t *testing.T) {
+	for name, f := range map[string]*fakeStore{"failing": {renewErr: jobs.ErrUnavailable}, "hanging": {hang: true}} {
+		f.queue = queued("wait")
+		var ran atomic.Int64
+		r := handlers.NewRegistry()
+		r.Register("wait", func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			began := time.Now()
+			<-ctx.Done()
+			ran.Store(int64(time.Since(began)))
+			return nil, ctx.Err()
+		})
+		o := options()
+		o.JobTimeout, o.Lease = time.Minute, 1200*time.Millisecond
+		stop := start(f, r, o)
+		waitFor(t, func() bool { return ran.Load() > 0 })
+		_ = stop()
+		if d := time.Duration(ran.Load()); d >= o.Lease {
+			t.Errorf("%s: ran %v with a %v lease", name, d, o.Lease)
 		}
 	}
 }

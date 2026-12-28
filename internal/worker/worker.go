@@ -79,10 +79,18 @@ type Engine struct {
 	inFlight map[string]*execution // by claim id
 }
 
+// execution is a job in progress. expiry cancels the handler before the lease
+// can run out. It is a timer of its own, so that a hanging database call cannot
+// delay it.
 type execution struct {
 	cancel context.CancelCauseFunc
-	// renewed is when the lease was last known to be extended.
-	renewed time.Time
+	expiry *time.Timer
+}
+
+// leaseBudget is how long after a claim or renewal was sent the handler may
+// keep running. The margin covers cancellation and clock drift.
+func (e *Engine) leaseBudget(sent time.Time) time.Duration {
+	return time.Until(sent.Add(e.opts.Lease * 5 / 6))
 }
 
 // New returns an Engine.
@@ -116,7 +124,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	beatCtx, stopBeat := context.WithCancel(writeCtx)
 	beatDone := make(chan struct{})
 	e.announce(beatCtx, false)
-	go func() { defer close(beatDone); e.heartbeat(beatCtx, ctx) }()
+	go func() {
+		defer close(beatDone)
+		var both sync.WaitGroup
+		both.Go(func() { e.renewLoop(beatCtx) })
+		both.Go(func() { e.maintain(beatCtx, ctx) })
+		both.Wait()
+	}()
 	defer func() { stopBeat(); <-beatDone }()
 
 	var wg sync.WaitGroup
@@ -157,6 +171,7 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 		// Not derived from stop: cancelling a claim mid-commit could strand
 		// the job in running.
 		ctx, cancel := context.WithTimeout(writeCtx, e.opts.DBTimeout)
+		sent := time.Now()
 		claim, err := e.claim(ctx)
 		cancel()
 
@@ -170,7 +185,7 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 			sleep(stop, jitter(e.opts.PollInterval))
 		default:
 			backoff = 0
-			e.process(jobCtx, writeCtx, claim)
+			e.process(jobCtx, writeCtx, claim, sent)
 		}
 	}
 }
@@ -182,7 +197,7 @@ func (e *Engine) claim(ctx context.Context) (*jobs.Claim, error) {
 	return e.store.Claim(ctx, e.opts.ID, e.opts.Lease)
 }
 
-func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {
+func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim, sent time.Time) {
 	e.active.Add(1)
 	defer e.active.Add(-1)
 
@@ -190,8 +205,10 @@ func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {
 	log.Info("job started")
 	runCtx, cancelRun := context.WithCancelCause(jobCtx)
 	defer cancelRun(nil)
+	expiry := time.AfterFunc(e.leaseBudget(sent), func() { cancelRun(errLeaseLost) })
+	defer expiry.Stop()
 	e.mu.Lock()
-	e.inFlight[c.ClaimID] = &execution{cancel: cancelRun, renewed: time.Now()}
+	e.inFlight[c.ClaimID] = &execution{cancel: cancelRun, expiry: expiry}
 	e.mu.Unlock()
 	// Removed only after the outcome is saved, so that saving is covered.
 	defer func() {
@@ -224,8 +241,22 @@ func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {
 	}
 }
 
-// heartbeat renews the leases of running jobs and recovers abandoned ones.
-func (e *Engine) heartbeat(ctx, stop context.Context) {
+// renewLoop does nothing but renew, so that nothing else can make renewals late.
+func (e *Engine) renewLoop(ctx context.Context) {
+	t := time.NewTicker(e.opts.Lease / 4)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			e.renew(ctx)
+		}
+	}
+}
+
+// maintain refreshes the registry entry and recovers abandoned jobs.
+func (e *Engine) maintain(ctx, stop context.Context) {
 	t := time.NewTicker(e.opts.Lease / 3)
 	defer t.Stop()
 	for {
@@ -234,7 +265,6 @@ func (e *Engine) heartbeat(ctx, stop context.Context) {
 			return
 		case <-t.C:
 		}
-		e.renew(ctx)
 		e.announce(ctx, stop.Err() != nil)
 		if stop.Err() == nil {
 			e.recover(ctx)
@@ -277,26 +307,25 @@ func (e *Engine) renew(ctx context.Context) {
 		return
 	}
 	sent := time.Now()
-	callCtx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, e.opts.Lease/3))
+	callCtx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, e.opts.Lease/4))
 	owned, err := e.store.Renew(callCtx, ids, e.opts.Lease)
 	cancel()
+	if err != nil {
+		e.log.Error("lease renewal failed", "error", err, "jobs", len(ids))
+		return
+	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err != nil {
-		e.log.Error("lease renewal failed", "error", err, "jobs", len(ids))
-	}
-	for _, id := range owned {
-		if x, ok := e.inFlight[id]; ok {
-			x.renewed = sent
-		}
-	}
 	for _, id := range ids {
 		x, ok := e.inFlight[id]
-		// Stop working on a job that is, or may soon be, owned by someone
-		// else: recovered already, or not renewed for two thirds of a lease.
-		if ok && ((err == nil && !slices.Contains(owned, id)) || time.Since(x.renewed) > e.opts.Lease*2/3) {
-			x.cancel(errLeaseLost)
+		if !ok {
+			continue
+		}
+		if !slices.Contains(owned, id) {
+			x.cancel(errLeaseLost) // recovered by another process
+		} else {
+			x.expiry.Reset(e.leaseBudget(sent))
 		}
 	}
 }
