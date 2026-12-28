@@ -14,6 +14,9 @@ type Bucket struct {
 	Time      time.Time `json:"time"`
 	Succeeded int       `json:"succeeded"`
 	Failed    int       `json:"failed"` // failed or dead-lettered
+	// Execution time of the jobs in this interval; zero when there are none.
+	P50MS float64 `json:"p50_ms"`
+	P95MS float64 `json:"p95_ms"`
 }
 
 // Stats is a snapshot of the queue.

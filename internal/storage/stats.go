@@ -45,7 +45,9 @@ func (s *Store) Stats(ctx context.Context) (jobs.Stats, error) {
 		)
 		SELECT b.t,
 			count(j.id) FILTER (WHERE j.status = 'succeeded'),
-			count(j.id) FILTER (WHERE j.status IN ('failed','dead_lettered'))
+			count(j.id) FILTER (WHERE j.status IN ('failed','dead_lettered')),
+			COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000), 0),
+			COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000), 0)
 		FROM b LEFT JOIN jobs j ON j.completed_at >= b.t AND j.completed_at < b.t + make_interval(secs => $1)
 		GROUP BY b.t ORDER BY b.t`, statsBucketSeconds, statsBuckets)
 	if err != nil {

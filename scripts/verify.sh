@@ -11,7 +11,7 @@ body='{"type":"example_task","payload":{"message":"Hello TaskGrid"},"priority":5
 check() { # expected_status description curl_args...
   local want=$1 what=$2; shift 2
   local got
-  got=$(curl -sS -m 10 -o /tmp/taskgrid-verify.json -w '%{http_code}' "$@")
+  got=$(curl -sS -m 10 ${API_TOKEN:+-H "Authorization: Bearer $API_TOKEN"} -o /tmp/taskgrid-verify.json -w '%{http_code}' "$@")
   if [ "$got" != "$want" ]; then
     echo "FAIL $what: got $got, want $want"; cat /tmp/taskgrid-verify.json; exit 1
   fi
@@ -48,4 +48,17 @@ await_status "$(job_id)" succeeded "echo succeeds"
 grep -q '"result":{"hello":"worker"}' /tmp/taskgrid-verify.json || { echo "FAIL echo result"; exit 1; }
 check 201 "submit fail" "${post[@]}" -d '{"type":"fail","payload":{}}'
 await_status "$(job_id)" failed "fail job fails"
+check 201 "submit dead-letter" "${post[@]}" -d '{"type":"fail","payload":{"transient":true},"max_attempts":2}'
+dead=$(job_id)
+await_status "$dead" dead_lettered "retries, then dead-letters"
+check 200 "failure history" "$base/api/v1/jobs/$dead/failures"
+grep -q '"attempt":2' /tmp/taskgrid-verify.json || { echo "FAIL second attempt not recorded"; exit 1; }
+check 200 "manual retry" -X POST "$base/api/v1/jobs/$dead/retry"
+check 200 "workers" "$base/api/v1/workers"
+grep -q '"status":"active"' /tmp/taskgrid-verify.json || { echo "FAIL no active worker registered"; exit 1; }
+check 200 "statistics" "$base/api/v1/stats"
+check 200 "metrics" "$base/metrics"
+grep -q '^taskgrid_database_up 1' /tmp/taskgrid-verify.json || { echo "FAIL metrics"; exit 1; }
+check 403 "cross-site request refused" -X POST "$base/api/v1/jobs/$dead/cancel" -H 'Sec-Fetch-Site: cross-site'
+check 200 "dashboard" "$base/"
 echo "all checks passed"

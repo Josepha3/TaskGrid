@@ -4,6 +4,12 @@ x-api-env: &api-env
   DATABASE_URL: postgres://${POSTGRES_USER:-taskgrid}:${POSTGRES_PASSWORD:?run scripts/init-env.sh}@postgres:5432/${POSTGRES_DB:-taskgrid}?sslmode=disable
   REDIS_ADDR: redis:6379
   LOG_LEVEL: ${LOG_LEVEL:-info}
+  DB_MAX_CONNS: ${API_DB_MAX_CONNS:-10}
+  QUEUE_MAX_DEPTH: ${QUEUE_MAX_DEPTH:-100000}
+  SUBMIT_RATE_LIMIT: ${SUBMIT_RATE_LIMIT:-0}
+  SUBMIT_BURST: ${SUBMIT_BURST:-100}
+  API_TOKEN: ${API_TOKEN:-}
+  DEMO_ENABLED: ${DEMO_ENABLED:-false}
 
 services:
   postgres:
@@ -51,7 +57,7 @@ services:
     image: taskgrid-api:dev
     environment: *api-env
     ports:
-      # Loopback only: the API has no authentication yet.
+      # Loopback only. Set API_TOKEN before exposing it any further.
       - "127.0.0.1:${API_PORT:-8080}:8080"
     depends_on:
       postgres:
@@ -84,6 +90,12 @@ services:
       WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-500ms}
       WORKER_JOB_TIMEOUT: ${WORKER_JOB_TIMEOUT:-30s}
       WORKER_SHUTDOWN_TIMEOUT: ${WORKER_SHUTDOWN_TIMEOUT:-20s}
+      WORKER_LEASE_DURATION: ${WORKER_LEASE_DURATION:-30s}
+      WORKER_RETRY_BASE_DELAY: ${WORKER_RETRY_BASE_DELAY:-1s}
+      WORKER_RETRY_MAX_DELAY: ${WORKER_RETRY_MAX_DELAY:-5m}
+      WORKER_FAIRNESS_INTERVAL: ${WORKER_FAIRNESS_INTERVAL:-10}
+      # Scraped from inside the Compose network only; no host port.
+      WORKER_METRICS_ADDR: 0.0.0.0:9090
     depends_on:
       postgres:
         condition: service_healthy
@@ -98,6 +110,19 @@ services:
     # Must exceed WORKER_SHUTDOWN_TIMEOUT plus 5s to save outcomes.
     stop_grace_period: 35s
     read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Optional: docker compose --profile monitoring up -d
+  # It cannot scrape the API when API_TOKEN is set.
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9091}:9090"
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped

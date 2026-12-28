@@ -26,7 +26,7 @@ func TestStatsAndMetrics(t *testing.T) {
 	startEngine(t, s, handlers.Builtin(time.Second), "w", 2)
 	await(t, s, ok, jobs.StatusSucceeded)
 	await(t, s, bad, jobs.StatusFailed)
-	e.create(submission) // a type without a handler, so it fails
+	e.create(submission)                // a type without a handler, so it fails
 	time.Sleep(2100 * time.Millisecond) // the statistics cache
 
 	r = e.do("GET", "/api/v1/stats", "", nil)

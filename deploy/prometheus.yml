@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: taskgrid-api
+    static_configs:
+      - targets: ["api:8080"]
+  # One target per replica, found through Docker's DNS.
+  - job_name: taskgrid-worker
+    dns_sd_configs:
+      - names: [worker]
+        type: A
+        port: 9090

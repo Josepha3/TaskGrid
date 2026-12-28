@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -43,6 +44,11 @@ type Options struct {
 	MaxQueueDepth int
 	// SubmitRate limits submissions per second for this process; 0 is no limit.
 	SubmitRate, SubmitBurst int
+	// APIToken, if set, is required as a bearer token on /api/ and /metrics.
+	APIToken    string
+	DemoEnabled bool
+	// Dashboard holds the built web UI; nil serves none.
+	Dashboard fs.FS
 }
 
 type server struct {
@@ -81,12 +87,12 @@ func New(o Options) http.Handler {
 	route("/api/v1/workers", map[string]http.HandlerFunc{"GET": s.workers}, "GET, HEAD")
 	route("/api/v1/stats", map[string]http.HandlerFunc{"GET": s.statsHandler}, "GET, HEAD")
 	route("/metrics", map[string]http.HandlerFunc{"GET": s.metrics.registry.Handler(s.refresh)}, "GET, HEAD")
+	route("/api/v1/info", map[string]http.HandlerFunc{"GET": s.info}, "GET, HEAD")
+	route("/api/v1/demo", map[string]http.HandlerFunc{"POST": s.demo}, "POST")
 	route("/health/live", map[string]http.HandlerFunc{"GET": s.live}, "GET, HEAD")
 	route("/health/ready", map[string]http.HandlerFunc{"GET": s.ready}, "GET, HEAD")
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		writeError(w, http.StatusNotFound, "not_found", "resource not found", nil)
-	})
-	return s.middleware(mux)
+	mux.HandleFunc("/", s.root())
+	return s.middleware(crossOrigin(s.authorize(mux)))
 }
 
 func (s *server) create(w http.ResponseWriter, r *http.Request) {

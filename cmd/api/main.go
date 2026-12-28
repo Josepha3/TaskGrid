@@ -11,11 +11,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -91,6 +93,14 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config.Config, log 
 	})
 	defer func() { _ = rdb.Close() }()
 
+	var dashboard fs.FS
+	if cfg.DashboardDir != "" {
+		if _, err := os.Stat(filepath.Join(cfg.DashboardDir, "index.html")); err != nil {
+			return fmt.Errorf("DASHBOARD_DIR: %w", err)
+		}
+		dashboard = os.DirFS(cfg.DashboardDir)
+	}
+
 	srv := &http.Server{
 		Handler: api.New(api.Options{
 			Store:            store,
@@ -102,6 +112,9 @@ func serve(ctx context.Context, stop context.CancelFunc, cfg config.Config, log 
 			MaxQueueDepth:    cfg.MaxQueueDepth,
 			SubmitRate:       cfg.SubmitRate,
 			SubmitBurst:      cfg.SubmitBurst,
+			APIToken:         cfg.APIToken,
+			DemoEnabled:      cfg.DemoEnabled,
+			Dashboard:        dashboard,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       cfg.RequestTimeout + 5*time.Second,
