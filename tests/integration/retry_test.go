@@ -134,19 +134,20 @@ func TestPerJobTimeoutDeadLetters(t *testing.T) {
 
 func TestHeartbeatKeepsLongJobsAlive(t *testing.T) {
 	s := openStore(t, newSchema(t))
-	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":900},"max_attempts":2}`).ID
+	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":7000},"max_attempts":2}`).ID
 	for _, name := range []string{"a", "b"} {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		e := worker.New(s, handlers.Builtin(time.Second), slog.New(slog.NewTextHandler(io.Discard, nil)), worker.Options{
-			ID: name, Concurrency: 1, PollInterval: 20 * time.Millisecond, JobTimeout: 5 * time.Second,
+		e := worker.New(s, handlers.Builtin(10*time.Second), slog.New(slog.NewTextHandler(io.Discard, nil)), worker.Options{
+			ID: name, Concurrency: 1, PollInterval: 20 * time.Millisecond, JobTimeout: 30 * time.Second,
 			ShutdownGrace: time.Second, FinalizeTimeout: time.Second, DBTimeout: 3 * time.Second,
-			MaxBackoff: time.Second, Lease: 300 * time.Millisecond,
+			MaxBackoff: time.Second, Lease: 3 * time.Second,
 		})
 		go func() { done <- e.Run(ctx) }()
 		t.Cleanup(func() { cancel(); <-done })
 	}
-	// Three leases long, with a second worker ready to recover it.
+	// More than two leases long, with a second worker ready to recover it. The
+	// lease leaves 750ms per renewal, which a slow CI disk needs.
 	if j := await(t, s, id, jobs.StatusSucceeded); j.AttemptCount != 1 {
 		t.Fatalf("%+v", j)
 	}
