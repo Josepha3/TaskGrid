@@ -25,6 +25,7 @@ type Store interface {
 	RequeueDeadLetters(ctx context.Context, jobType string, limit int) (int64, error)
 	Failures(ctx context.Context, id string) ([]jobs.Failure, error)
 	Ready(ctx context.Context) error
+	Stats(ctx context.Context) (jobs.Stats, error)
 	Workers(ctx context.Context) ([]jobs.WorkerInfo, error)
 	QueueDepth(ctx context.Context, limit int) (int, error)
 	HasKey(ctx context.Context, key string) (bool, error)
@@ -48,11 +49,14 @@ type server struct {
 	Options
 	limiter *rateLimiter
 	queue   *capacity
+	metrics *apiMetrics
+	stats   *statsCache
 }
 
 // New returns the HTTP handler.
 func New(o Options) http.Handler {
-	s := &server{Options: o, limiter: newRateLimiter(o.SubmitRate, o.SubmitBurst)}
+	s := &server{Options: o, limiter: newRateLimiter(o.SubmitRate, o.SubmitBurst),
+		metrics: newAPIMetrics(), stats: &statsCache{load: o.Store.Stats}}
 	if o.MaxQueueDepth > 0 {
 		s.queue = &capacity{limit: o.MaxQueueDepth, count: o.Store.QueueDepth}
 	}
@@ -75,6 +79,8 @@ func New(o Options) http.Handler {
 	route("/api/v1/jobs/{id}/failures", map[string]http.HandlerFunc{"GET": s.failures}, "GET, HEAD")
 	route("/api/v1/dead-letters/retry", map[string]http.HandlerFunc{"POST": s.retryDeadLetters}, "POST")
 	route("/api/v1/workers", map[string]http.HandlerFunc{"GET": s.workers}, "GET, HEAD")
+	route("/api/v1/stats", map[string]http.HandlerFunc{"GET": s.statsHandler}, "GET, HEAD")
+	route("/metrics", map[string]http.HandlerFunc{"GET": s.metrics.registry.Handler(s.refresh)}, "GET, HEAD")
 	route("/health/live", map[string]http.HandlerFunc{"GET": s.live}, "GET, HEAD")
 	route("/health/ready", map[string]http.HandlerFunc{"GET": s.ready}, "GET, HEAD")
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
@@ -123,6 +129,9 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Location", "/api/v1/jobs/"+job.ID)
 	status := http.StatusCreated
+	if created {
+		s.metrics.submitted.Add(1)
+	}
 	if !created {
 		status = http.StatusOK
 		w.Header().Set("Idempotency-Replayed", "true")
@@ -136,6 +145,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, key string) bool 
 	if s.limiter != nil {
 		if ok, wait := s.limiter.allow(time.Now()); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+			s.metrics.rejected.Add(1, "rate_limited")
 			writeError(w, http.StatusTooManyRequests, "rate_limited", "submission rate limit exceeded", nil)
 			return false
 		}
@@ -153,6 +163,7 @@ func (s *server) admit(w http.ResponseWriter, r *http.Request, key string) bool 
 	}
 	if !ok {
 		w.Header().Set("Retry-After", "5")
+		s.metrics.rejected.Add(1, "queue_full")
 		writeError(w, http.StatusTooManyRequests, "queue_full", "the job queue is full", nil)
 	}
 	return ok

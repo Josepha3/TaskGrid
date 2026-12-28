@@ -10,6 +10,8 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/Josepha3/TaskGrid/internal/config"
 	"github.com/Josepha3/TaskGrid/internal/handlers"
 	"github.com/Josepha3/TaskGrid/internal/logging"
+	"github.com/Josepha3/TaskGrid/internal/metrics"
 	"github.com/Josepha3/TaskGrid/internal/storage"
 	"github.com/Josepha3/TaskGrid/internal/worker"
 	"github.com/Josepha3/TaskGrid/migrations"
@@ -63,8 +66,22 @@ func run(args []string) error {
 	log := logging.New(os.Stdout, cfg.LogLevel)
 	registry := handlers.Builtin(cfg.MaxSleep)
 	id := workerID()
+	var registryM metrics.Registry
+	workerMetrics := worker.NewMetrics(&registryM)
+	if cfg.MetricsAddr != "" {
+		ln, err := net.Listen("tcp", cfg.MetricsAddr)
+		if err != nil {
+			return fmt.Errorf("metrics listen: %w", err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", registryM.Handler(nil))
+		srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+		go func() { _ = srv.Serve(ln) }()
+		defer func() { _ = srv.Close() }()
+	}
 	engine := worker.New(store, registry, log, worker.Options{
 		ID:              id,
+		Metrics:         workerMetrics,
 		Concurrency:     cfg.Concurrency,
 		PollInterval:    cfg.PollInterval,
 		JobTimeout:      cfg.JobTimeout,

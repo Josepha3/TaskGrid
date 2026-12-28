@@ -56,6 +56,7 @@ type Options struct {
 	// Every FairnessEvery-th claim takes the longest-waiting job instead of the
 	// highest-priority one. Zero means strict priority.
 	FairnessEvery int
+	Metrics       *Metrics // optional
 }
 
 const maxErrorRunes = 1000
@@ -133,6 +134,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	}()
 	defer func() { stopBeat(); <-beatDone }()
 
+	if m := e.opts.Metrics; m != nil {
+		m.slots.Set(float64(e.opts.Concurrency))
+		m.active.Set(0)
+		m.recovered.Add(0)
+		m.claimErrors.Add(0)
+	}
+
 	var wg sync.WaitGroup
 	for range e.opts.Concurrency {
 		wg.Go(func() { e.slot(ctx, jobCtx, writeCtx) })
@@ -177,6 +185,9 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 
 		switch {
 		case err != nil:
+			if m := e.opts.Metrics; m != nil {
+				m.claimErrors.Add(1)
+			}
 			backoff = e.nextBackoff(backoff)
 			e.log.Error("claim failed", "error", err, "retry_in", backoff.String())
 			sleep(stop, jitter(backoff))
@@ -200,6 +211,13 @@ func (e *Engine) claim(ctx context.Context) (*jobs.Claim, error) {
 func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim, sent time.Time) {
 	e.active.Add(1)
 	defer e.active.Add(-1)
+	if m := e.opts.Metrics; m != nil {
+		m.active.Add(1)
+		defer m.active.Add(-1)
+		if j := c.Job; j.StartedAt != nil {
+			m.wait.Observe(max(j.StartedAt.Sub(j.ScheduledAt).Seconds(), 0))
+		}
+	}
 
 	log := e.log.With("job_id", c.Job.ID, "job_type", c.Job.Type, "claim_id", c.ClaimID, "attempt", c.Job.AttemptCount)
 	log.Info("job started")
@@ -230,6 +248,20 @@ func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim, sent t
 	fields := []any{"status", status, "duration_ms", duration.Milliseconds()}
 	if outcome.Error != "" {
 		fields = append(fields, "error", outcome.Error, "failure_kind", outcome.Kind)
+	}
+	if m := e.opts.Metrics; m != nil {
+		// Only registered names become labels: types are chosen by clients.
+		jobType := c.Job.Type
+		if _, ok := e.registry.Lookup(jobType); !ok {
+			jobType = "unknown"
+		}
+		m.execution.Observe(duration.Seconds(), jobType)
+		if err == nil {
+			m.finished.Add(1, jobType, string(status))
+		}
+		if outcome.Kind != "" {
+			m.failures.Add(1, string(outcome.Kind))
+		}
 	}
 	switch {
 	case errors.Is(err, jobs.ErrClaimLost):
@@ -338,6 +370,9 @@ func (e *Engine) recover(ctx context.Context) {
 	if err != nil {
 		e.log.Error("lease recovery failed", "error", err)
 	} else if n > 0 {
+		if m := e.opts.Metrics; m != nil {
+			m.recovered.Add(float64(n))
+		}
 		e.log.Warn("recovered abandoned jobs", "count", n)
 	}
 }

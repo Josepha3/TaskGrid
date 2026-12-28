@@ -382,7 +382,7 @@ func TestUpgradeFromPhase1(t *testing.T) {
 	e.sql(`INSERT INTO jobs (type, payload, status, completed_at) VALUES ('echo', '{}', 'cancelled', now())`)
 
 	applied, err := storage.Migrate(ctx, dbURL, migrations.FS)
-	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql", "0003_retries_dead_letter.sql", "0004_leases.sql", "0005_fairness.sql", "0006_workers.sql"}) {
+	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql", "0003_retries_dead_letter.sql", "0004_leases.sql", "0005_fairness.sql", "0006_workers.sql", "0007_stats_index.sql"}) {
 		t.Fatalf("applied %v: %v", applied, err)
 	}
 	s := openStore(t, dbURL)

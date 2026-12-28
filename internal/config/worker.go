@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"strconv"
 	"time"
@@ -22,6 +23,7 @@ type Worker struct {
 	RetryMaxDelay    time.Duration
 	Lease            time.Duration
 	FairnessEvery    int
+	MetricsAddr      string // empty disables the metrics server
 	DBMaxConns       int32
 	DBConnectTimeout time.Duration
 }
@@ -56,6 +58,7 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 
 	c := Worker{
 		DatabaseURL:      getenv("DATABASE_URL"),
+		MetricsAddr:      getenv("WORKER_METRICS_ADDR"),
 		Concurrency:      num("WORKER_CONCURRENCY", 4, 1, 256),
 		PollInterval:     dur("WORKER_POLL_INTERVAL", 500*time.Millisecond, 10*time.Millisecond, time.Minute),
 		JobTimeout:       dur("WORKER_JOB_TIMEOUT", 30*time.Second, 100*time.Millisecond, time.Hour),
@@ -72,6 +75,12 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 
 	if c.RetryMaxDelay < c.RetryBaseDelay {
 		fail("WORKER_RETRY_MAX_DELAY must not be below WORKER_RETRY_BASE_DELAY")
+	}
+
+	if c.MetricsAddr != "" {
+		if _, _, err := net.SplitHostPort(c.MetricsAddr); err != nil {
+			fail("WORKER_METRICS_ADDR must be host:port")
+		}
 	}
 
 	level := getenv("LOG_LEVEL")
