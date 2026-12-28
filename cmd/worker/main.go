@@ -72,10 +72,11 @@ func run(args []string) error {
 		FinalizeTimeout: 5 * time.Second,
 		DBTimeout:       statementTimeout + cfg.DBConnectTimeout + time.Second,
 		// Renewal and recovery share the pool with the slots.
-		MaxBackoff: 15 * time.Second,
-		RetryBase:  cfg.RetryBaseDelay,
-		RetryMax:   cfg.RetryMaxDelay,
-		Lease:      cfg.Lease,
+		MaxBackoff:    15 * time.Second,
+		RetryBase:     cfg.RetryBaseDelay,
+		RetryMax:      cfg.RetryMaxDelay,
+		Lease:         cfg.Lease,
+		FairnessEvery: cfg.FairnessEvery,
 	})
 	log.Info("worker started", "worker_id", id, "concurrency", cfg.Concurrency, "job_types", registry.Types())
 	context.AfterFunc(ctx, stop) // a second signal kills the process

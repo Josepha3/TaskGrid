@@ -24,6 +24,9 @@ type Config struct {
 	RequestTimeout   time.Duration
 	ReadinessTimeout time.Duration
 	ShutdownTimeout  time.Duration
+	MaxQueueDepth    int
+	SubmitRate       int
+	SubmitBurst      int
 }
 
 // Load reads configuration through getenv and reports every problem at once.
@@ -71,6 +74,9 @@ func Load(getenv func(string) string) (Config, error) {
 		DBConnectTimeout: dur("DB_CONNECT_TIMEOUT", 3*time.Second),
 		RequestTimeout:   dur("REQUEST_TIMEOUT", 5*time.Second),
 		ReadinessTimeout: dur("READINESS_TIMEOUT", 2*time.Second),
+		MaxQueueDepth:    int(num("QUEUE_MAX_DEPTH", 100000, 0, 10_000_000)),
+		SubmitRate:       int(num("SUBMIT_RATE_LIMIT", 0, 0, 100000)),
+		SubmitBurst:      int(num("SUBMIT_BURST", 100, 1, 100000)),
 		ShutdownTimeout:  dur("SHUTDOWN_TIMEOUT", 10*time.Second),
 	}
 	if err := c.LogLevel.UnmarshalText([]byte(str("LOG_LEVEL", "info"))); err != nil {

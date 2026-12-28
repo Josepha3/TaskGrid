@@ -23,6 +23,7 @@ import (
 // Store is the queue persistence the engine needs.
 type Store interface {
 	Claim(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error)
+	ClaimOldest(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error)
 	Renew(ctx context.Context, claimIDs []string, lease time.Duration) ([]string, error)
 	Recover(ctx context.Context, limit int) (int64, error)
 	Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) (jobs.Status, error)
@@ -50,6 +51,9 @@ type Options struct {
 	// times per lease, and expired leases of any worker are recovered just as
 	// often.
 	Lease time.Duration
+	// Every FairnessEvery-th claim takes the longest-waiting job instead of the
+	// highest-priority one. Zero means strict priority.
+	FairnessEvery int
 }
 
 const maxErrorRunes = 1000
@@ -68,6 +72,7 @@ type Engine struct {
 	log      *slog.Logger
 	active   atomic.Int64
 
+	claims   atomic.Uint64
 	mu       sync.Mutex
 	inFlight map[string]*execution // by claim id
 }
@@ -145,7 +150,7 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 		// Not derived from stop: cancelling a claim mid-commit could strand
 		// the job in running.
 		ctx, cancel := context.WithTimeout(writeCtx, e.opts.DBTimeout)
-		claim, err := e.store.Claim(ctx, e.opts.ID, e.opts.Lease)
+		claim, err := e.claim(ctx)
 		cancel()
 
 		switch {
@@ -161,6 +166,13 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 			e.process(jobCtx, writeCtx, claim)
 		}
 	}
+}
+
+func (e *Engine) claim(ctx context.Context) (*jobs.Claim, error) {
+	if n := e.opts.FairnessEvery; n > 0 && e.claims.Add(1)%uint64(n) == 0 {
+		return e.store.ClaimOldest(ctx, e.opts.ID, e.opts.Lease)
+	}
+	return e.store.Claim(ctx, e.opts.ID, e.opts.Lease)
 }
 
 func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {

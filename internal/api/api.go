@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/Josepha3/TaskGrid/internal/jobs"
@@ -24,6 +25,8 @@ type Store interface {
 	RequeueDeadLetters(ctx context.Context, jobType string, limit int) (int64, error)
 	Failures(ctx context.Context, id string) ([]jobs.Failure, error)
 	Ready(ctx context.Context) error
+	QueueDepth(ctx context.Context, limit int) (int, error)
+	HasKey(ctx context.Context, key string) (bool, error)
 }
 
 // Options configures the handler. RedisPing may be nil.
@@ -34,13 +37,24 @@ type Options struct {
 	MaxBodyBytes     int64
 	RequestTimeout   time.Duration
 	ReadinessTimeout time.Duration
+	// MaxQueueDepth rejects submissions when this many jobs wait; 0 is no limit.
+	MaxQueueDepth int
+	// SubmitRate limits submissions per second for this process; 0 is no limit.
+	SubmitRate, SubmitBurst int
 }
 
-type server struct{ Options }
+type server struct {
+	Options
+	limiter *rateLimiter
+	queue   *capacity
+}
 
 // New returns the HTTP handler.
 func New(o Options) http.Handler {
-	s := &server{o}
+	s := &server{Options: o, limiter: newRateLimiter(o.SubmitRate, o.SubmitBurst)}
+	if o.MaxQueueDepth > 0 {
+		s.queue = &capacity{limit: o.MaxQueueDepth, count: o.Store.QueueDepth}
+	}
 	mux := http.NewServeMux()
 
 	// The method-less fallbacks turn the mux's plain-text 405 into JSON.
@@ -97,6 +111,9 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if !s.admit(w, r, key) {
+		return
+	}
 	job, created, err := s.Store.Create(r.Context(), n, key)
 	if err != nil {
 		s.fail(w, r, err)
@@ -109,6 +126,34 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Idempotency-Replayed", "true")
 	}
 	writeJSON(w, status, job)
+}
+
+// admit applies backpressure. A repeat of an accepted submission adds no work,
+// so it is let through even when the queue is full.
+func (s *server) admit(w http.ResponseWriter, r *http.Request, key string) bool {
+	if s.limiter != nil {
+		if ok, wait := s.limiter.allow(time.Now()); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "submission rate limit exceeded", nil)
+			return false
+		}
+	}
+	if s.queue == nil {
+		return true
+	}
+	ok, err := s.queue.reserve(r.Context())
+	if err == nil && !ok && key != "" {
+		ok, err = s.Store.HasKey(r.Context(), key)
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return false
+	}
+	if !ok {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "queue_full", "the job queue is full", nil)
+	}
+	return ok
 }
 
 func (s *server) get(w http.ResponseWriter, r *http.Request) {

@@ -17,7 +17,14 @@ import (
 // the commit re-checks status = 'queued' and no longer matches.
 //
 // The sub-select must stay a scalar "id = (...)" so that it runs exactly once.
-const claimSQL = `
+const claimSQL = claimHead + `
+		ORDER BY priority DESC, scheduled_at, created_at, id` + claimTail
+
+// claimOldestSQL ignores priority so that low-priority jobs cannot starve.
+const claimOldestSQL = claimHead + `
+		ORDER BY scheduled_at, created_at, id` + claimTail
+
+const claimHead = `
 	UPDATE jobs SET
 		status = 'running',
 		attempt_count = attempt_count + 1,
@@ -31,8 +38,9 @@ const claimSQL = `
 		failure_kind = NULL
 	WHERE id = (
 		SELECT id FROM jobs
-		WHERE status IN ('queued','retrying') AND scheduled_at <= now() AND attempt_count < max_attempts
-		ORDER BY priority DESC, scheduled_at, created_at, id
+		WHERE status IN ('queued','retrying') AND scheduled_at <= now() AND attempt_count < max_attempts`
+
+const claimTail = `
 		LIMIT 1
 		FOR UPDATE SKIP LOCKED
 	)
@@ -44,9 +52,18 @@ const claimSQL = `
 // If the connection is lost around the commit, the job can be left running
 // with no one executing it until its lease expires and Recover returns it.
 func (s *Store) Claim(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error) {
+	return s.claim(ctx, claimSQL, workerID, lease)
+}
+
+// ClaimOldest is Claim for the longest-waiting job, whatever its priority.
+func (s *Store) ClaimOldest(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error) {
+	return s.claim(ctx, claimOldestSQL, workerID, lease)
+}
+
+func (s *Store) claim(ctx context.Context, query, workerID string, lease time.Duration) (*jobs.Claim, error) {
 	var c jobs.Claim
 	var err error
-	c.Job, err = scanJob(s.pool.QueryRow(ctx, claimSQL, workerID, lease.Seconds()), &c.ClaimID)
+	c.Job, err = scanJob(s.pool.QueryRow(ctx, query, workerID, lease.Seconds()), &c.ClaimID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

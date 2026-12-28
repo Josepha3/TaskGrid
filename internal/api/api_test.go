@@ -35,6 +35,8 @@ func (f fakeStore) Requeue(context.Context, string) (jobs.Job, error) {
 }
 func (f fakeStore) RequeueDeadLetters(context.Context, string, int) (int64, error) { return 0, f.err }
 func (f fakeStore) Failures(context.Context, string) ([]jobs.Failure, error)       { return nil, f.err }
+func (f fakeStore) QueueDepth(context.Context, int) (int, error)                   { return 0, f.err }
+func (f fakeStore) HasKey(context.Context, string) (bool, error)                   { return false, f.err }
 func (f fakeStore) Ready(context.Context) error                                    { return f.err }
 
 const id = "0b6f6a1e-9a0e-4c58-8a2e-0d0f3a1f2b3c"
@@ -100,7 +102,7 @@ func TestErrorResponses(t *testing.T) {
 }
 
 func TestPanicRecovery(t *testing.T) {
-	s := &server{Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RequestTimeout: time.Second}}
+	s := &server{Options: Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RequestTimeout: time.Second}}
 	rec := httptest.NewRecorder()
 	s.middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })).
 		ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))

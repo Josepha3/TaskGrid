@@ -139,6 +139,27 @@ func (s *Store) Create(ctx context.Context, n jobs.NewJob, key string) (job jobs
 	return job, false, nil
 }
 
+// QueueDepth counts jobs waiting to run, stopping at limit.
+func (s *Store) QueueDepth(ctx context.Context, limit int) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM
+		(SELECT 1 FROM jobs WHERE status IN ('queued','retrying') LIMIT $1) q`, limit).Scan(&n)
+	if err != nil {
+		return 0, classify(err)
+	}
+	return n, nil
+}
+
+// HasKey reports whether an idempotency key has been used.
+func (s *Store) HasKey(ctx context.Context, key string) (bool, error) {
+	var found bool
+	err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_key = $1)", key).Scan(&found)
+	if err != nil {
+		return false, classify(err)
+	}
+	return found, nil
+}
+
 // Get returns one job. id must already be a valid UUID.
 func (s *Store) Get(ctx context.Context, id string) (jobs.Job, error) {
 	j, err := scanJob(s.pool.QueryRow(ctx, "SELECT "+columns+" FROM jobs WHERE id = $1", id))

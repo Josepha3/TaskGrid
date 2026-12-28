@@ -42,6 +42,10 @@ func (f *fakeStore) Renew(_ context.Context, ids []string, _ time.Duration) ([]s
 	return ids, nil
 }
 
+func (f *fakeStore) ClaimOldest(ctx context.Context, w string, l time.Duration) (*jobs.Claim, error) {
+	return f.Claim(ctx, w, l)
+}
+
 func (f *fakeStore) Recover(context.Context, int) (int64, error) { return 0, nil }
 
 func (f *fakeStore) Claim(context.Context, string, time.Duration) (*jobs.Claim, error) {
