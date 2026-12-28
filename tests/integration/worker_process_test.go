@@ -118,7 +118,7 @@ func TestWorkerProcessGracefulShutdown(t *testing.T) {
 		status jobs.Status
 	}{
 		"finishes within grace": {"10s", jobs.StatusSucceeded},
-		"cancelled after grace": {"200ms", jobs.StatusFailed},
+		"cancelled after grace": {"200ms", jobs.StatusRetrying},
 	} {
 		id := add(t, s, `{"type":"sleep","payload":{"duration_ms":1500}}`).ID
 		p := startWorker(t, bin, dbURL, "WORKER_CONCURRENCY=1", "WORKER_SHUTDOWN_TIMEOUT="+tc.grace)

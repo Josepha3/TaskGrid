@@ -120,8 +120,8 @@ func TestExecutionLifecycle(t *testing.T) {
 		{`{"type":"fail","payload":{}}`, "", "intentional failure requested", jobs.StatusFailed},
 		{`{"type":"unknown","payload":{}}`, "", "no handler is registered for this job type", jobs.StatusFailed},
 		{`{"type":"sleep","payload":{"duration_ms":"x"}}`, "", "invalid payload: unknown field or wrong type", jobs.StatusFailed},
-		{`{"type":"sleep","payload":{"duration_ms":2000}}`, "", "execution timeout exceeded", jobs.StatusFailed},
-		{`{"type":"boom","payload":{}}`, "", "handler panicked", jobs.StatusFailed},
+		{`{"type":"sleep","payload":{"duration_ms":2000},"max_attempts":1}`, "", "execution timeout exceeded", jobs.StatusDeadLettered},
+		{`{"type":"boom","payload":{},"max_attempts":1}`, "", "handler panicked", jobs.StatusDeadLettered},
 	}
 	r := handlers.Builtin(10 * time.Second)
 	r.Register("boom", func(context.Context, json.RawMessage) (json.RawMessage, error) { panic("boom") })
@@ -321,23 +321,23 @@ func TestConditionalCompletion(t *testing.T) {
 	bad := jobs.Outcome{Status: jobs.StatusFailed, Error: "late"}
 	const other = "00000000-0000-0000-0000-000000000000"
 
-	if err := s.Finish(ctx, id, other, ok); !errors.Is(err, jobs.ErrClaimLost) {
+	if _, err := s.Finish(ctx, id, other, ok); !errors.Is(err, jobs.ErrClaimLost) {
 		t.Fatalf("finishing a queued job: %v", err)
 	}
 	c := claim(t, s, "w")
-	if err := s.Finish(ctx, id, other, ok); !errors.Is(err, jobs.ErrClaimLost) {
+	if _, err := s.Finish(ctx, id, other, ok); !errors.Is(err, jobs.ErrClaimLost) {
 		t.Fatalf("wrong claim: %v", err)
 	}
-	if err := s.Finish(ctx, id, c.ClaimID, jobs.Outcome{Status: jobs.StatusQueued}); err == nil {
+	if _, err := s.Finish(ctx, id, c.ClaimID, jobs.Outcome{Status: jobs.StatusQueued}); err == nil {
 		t.Fatal("requeue accepted")
 	}
-	if err := s.Finish(ctx, id, c.ClaimID, ok); err != nil {
+	if _, err := s.Finish(ctx, id, c.ClaimID, ok); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Finish(ctx, id, c.ClaimID, ok); err != nil {
+	if _, err := s.Finish(ctx, id, c.ClaimID, ok); err != nil {
 		t.Fatalf("repeating a saved outcome must be harmless: %v", err)
 	}
-	if err := s.Finish(ctx, id, c.ClaimID, bad); !errors.Is(err, jobs.ErrClaimLost) {
+	if _, err := s.Finish(ctx, id, c.ClaimID, bad); !errors.Is(err, jobs.ErrClaimLost) {
 		t.Fatalf("overwrite: %v", err)
 	}
 	if j := get(t, s, id); j.Status != jobs.StatusSucceeded || j.LastError != nil {
@@ -382,7 +382,7 @@ func TestUpgradeFromPhase1(t *testing.T) {
 	e.sql(`INSERT INTO jobs (type, payload, status, completed_at) VALUES ('echo', '{}', 'cancelled', now())`)
 
 	applied, err := storage.Migrate(ctx, dbURL, migrations.FS)
-	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql"}) {
+	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql", "0003_retries_dead_letter.sql"}) {
 		t.Fatalf("applied %v: %v", applied, err)
 	}
 	s := openStore(t, dbURL)

@@ -20,6 +20,9 @@ type Store interface {
 	Get(ctx context.Context, id string) (jobs.Job, error)
 	List(ctx context.Context, f jobs.ListFilter) ([]jobs.Job, *jobs.Cursor, error)
 	Cancel(ctx context.Context, id string) (jobs.Job, error)
+	Requeue(ctx context.Context, id string) (jobs.Job, error)
+	RequeueDeadLetters(ctx context.Context, jobType string, limit int) (int64, error)
+	Failures(ctx context.Context, id string) ([]jobs.Failure, error)
 	Ready(ctx context.Context) error
 }
 
@@ -53,6 +56,9 @@ func New(o Options) http.Handler {
 	route("/api/v1/jobs", map[string]http.HandlerFunc{"POST": s.create, "GET": s.list}, "GET, HEAD, POST")
 	route("/api/v1/jobs/{id}", map[string]http.HandlerFunc{"GET": s.get}, "GET, HEAD")
 	route("/api/v1/jobs/{id}/cancel", map[string]http.HandlerFunc{"POST": s.cancel}, "POST")
+	route("/api/v1/jobs/{id}/retry", map[string]http.HandlerFunc{"POST": s.retry}, "POST")
+	route("/api/v1/jobs/{id}/failures", map[string]http.HandlerFunc{"GET": s.failures}, "GET, HEAD")
+	route("/api/v1/dead-letters/retry", map[string]http.HandlerFunc{"POST": s.retryDeadLetters}, "POST")
 	route("/health/live", map[string]http.HandlerFunc{"GET": s.live}, "GET, HEAD")
 	route("/health/ready", map[string]http.HandlerFunc{"GET": s.ready}, "GET, HEAD")
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
@@ -158,7 +164,7 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 	job, err := s.Store.Cancel(r.Context(), id)
 	if errors.Is(err, jobs.ErrNotCancellable) {
 		writeError(w, http.StatusConflict, "job_not_cancellable",
-			"only queued jobs can be cancelled; current status is "+string(job.Status), nil)
+			"only queued or retrying jobs can be cancelled; current status is "+string(job.Status), nil)
 		return
 	}
 	if err != nil {
@@ -166,6 +172,55 @@ func (s *server) cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) retry(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	job, err := s.Store.Requeue(r.Context(), id)
+	if errors.Is(err, jobs.ErrNotRetryable) {
+		writeError(w, http.StatusConflict, "job_not_retryable",
+			"only failed or dead_lettered jobs can be retried; current status is "+string(job.Status), nil)
+		return
+	}
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *server) failures(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.Store.Failures(r.Context(), id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []jobs.Failure{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"failures": items})
+}
+
+// retryDeadLetters requeues a bounded batch, optionally of one type.
+func (s *server) retryDeadLetters(w http.ResponseWriter, r *http.Request) {
+	jobType := r.URL.Query().Get("type")
+	if jobType != "" && !jobs.ValidType(jobType) {
+		writeError(w, http.StatusBadRequest, "invalid_query", "type is not a valid job type", nil)
+		return
+	}
+	n, err := s.Store.RequeueDeadLetters(r.Context(), jobType, 1000)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"requeued": n})
 }
 
 func pathID(w http.ResponseWriter, r *http.Request) (string, bool) {

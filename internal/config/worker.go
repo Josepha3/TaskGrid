@@ -18,6 +18,8 @@ type Worker struct {
 	JobTimeout       time.Duration
 	ShutdownTimeout  time.Duration
 	MaxSleep         time.Duration
+	RetryBaseDelay   time.Duration
+	RetryMaxDelay    time.Duration
 	DBMaxConns       int32
 	DBConnectTimeout time.Duration
 }
@@ -57,10 +59,16 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 		JobTimeout:       dur("WORKER_JOB_TIMEOUT", 30*time.Second, 100*time.Millisecond, time.Hour),
 		ShutdownTimeout:  dur("WORKER_SHUTDOWN_TIMEOUT", 20*time.Second, 100*time.Millisecond, 10*time.Minute),
 		MaxSleep:         dur("WORKER_MAX_SLEEP", 30*time.Second, time.Millisecond, time.Hour),
+		RetryBaseDelay:   dur("WORKER_RETRY_BASE_DELAY", time.Second, 10*time.Millisecond, time.Hour),
+		RetryMaxDelay:    dur("WORKER_RETRY_MAX_DELAY", 5*time.Minute, 10*time.Millisecond, 24*time.Hour),
 		DBConnectTimeout: dur("DB_CONNECT_TIMEOUT", 3*time.Second, 100*time.Millisecond, time.Minute),
 	}
 	// Database calls are short, so slots can share a modest pool.
 	c.DBMaxConns = int32(num("DB_MAX_CONNS", max(1, min(c.Concurrency+1, 10)), 1, 500))
+
+	if c.RetryMaxDelay < c.RetryBaseDelay {
+		fail("WORKER_RETRY_MAX_DELAY must not be below WORKER_RETRY_BASE_DELAY")
+	}
 
 	level := getenv("LOG_LEVEL")
 	if level != "" && c.LogLevel.UnmarshalText([]byte(level)) != nil {

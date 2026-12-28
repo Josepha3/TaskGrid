@@ -35,9 +35,12 @@ const (
 type Handler func(ctx context.Context, payload json.RawMessage) (json.RawMessage, error)
 
 // Error is a failure whose message is safe to store and log: it must not
-// contain payload contents or secrets. Any other error type is recorded only as
-// a generic failure.
-type Error struct{ Message string }
+// contain payload contents or secrets. It is permanent unless Retryable. Any
+// other error type is recorded as a generic transient failure and retried.
+type Error struct {
+	Message   string
+	Retryable bool
+}
 
 func (e *Error) Error() string { return e.Message }
 
@@ -93,10 +96,10 @@ func decode(payload json.RawMessage, into any) error {
 	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(into); err != nil {
-		return &Error{"invalid payload: unknown field or wrong type"}
+		return &Error{Message: "invalid payload: unknown field or wrong type"}
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return &Error{"invalid payload: trailing data"}
+		return &Error{Message: "invalid payload: trailing data"}
 	}
 	return nil
 }
@@ -111,7 +114,7 @@ func Sleep(max time.Duration) Handler {
 			return nil, err
 		}
 		if p.DurationMS == nil || *p.DurationMS < 0 || *p.DurationMS > max.Milliseconds() {
-			return nil, &Error{fmt.Sprintf("invalid payload: duration_ms must be between 0 and %d", max.Milliseconds())}
+			return nil, &Error{Message: fmt.Sprintf("invalid payload: duration_ms must be between 0 and %d", max.Milliseconds())}
 		}
 		t := time.NewTimer(time.Duration(*p.DurationMS) * time.Millisecond)
 		defer t.Stop()
@@ -139,7 +142,7 @@ func Compute(ctx context.Context, payload json.RawMessage) (json.RawMessage, err
 		n = *p.Iterations
 	}
 	if p.Data == nil || len(*p.Data) > maxComputeData || n < 1 || n > maxComputeIterations {
-		return nil, &Error{fmt.Sprintf("invalid payload: need data of at most %d bytes and iterations between 1 and %d",
+		return nil, &Error{Message: fmt.Sprintf("invalid payload: need data of at most %d bytes and iterations between 1 and %d",
 			maxComputeData, maxComputeIterations)}
 	}
 	sum := sha256.Sum256([]byte(*p.Data))
@@ -152,7 +155,40 @@ func Compute(ctx context.Context, payload json.RawMessage) (json.RawMessage, err
 	return json.Marshal(map[string]any{"sha256": hex.EncodeToString(sum[:]), "iterations": n})
 }
 
-// Fail always returns a controlled error.
-func Fail(context.Context, json.RawMessage) (json.RawMessage, error) {
-	return nil, &Error{"intentional failure requested"}
+// Fail returns a controlled error, to exercise failure handling. By default the
+// failure is permanent. {"transient": true} makes it retryable, and
+// {"succeed_on_attempt": n} fails transiently until attempt n.
+func Fail(ctx context.Context, payload json.RawMessage) (json.RawMessage, error) {
+	var p struct {
+		Transient        bool `json:"transient"`
+		SucceedOnAttempt int  `json:"succeed_on_attempt"`
+	}
+	_ = json.Unmarshal(payload, &p) // anything else means "fail permanently"
+	switch {
+	case p.SucceedOnAttempt > 0 && Info(ctx).Attempt >= p.SucceedOnAttempt:
+		return json.Marshal(map[string]int{"succeeded_on_attempt": Info(ctx).Attempt})
+	case p.SucceedOnAttempt > 0 || p.Transient:
+		return nil, &Error{Message: "intentional transient failure", Retryable: true}
+	}
+	return nil, &Error{Message: "intentional failure requested"}
+}
+
+// JobInfo identifies the execution in progress. Handlers with side effects can
+// use JobID as an idempotency key, because a job may run more than once.
+type JobInfo struct {
+	JobID   string
+	Attempt int
+}
+
+type infoKey struct{}
+
+// WithInfo attaches JobInfo to a handler context.
+func WithInfo(ctx context.Context, i JobInfo) context.Context {
+	return context.WithValue(ctx, infoKey{}, i)
+}
+
+// Info returns the JobInfo of a handler context, or the zero value.
+func Info(ctx context.Context) JobInfo {
+	i, _ := ctx.Value(infoKey{}).(JobInfo)
+	return i
 }

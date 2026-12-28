@@ -24,10 +24,12 @@ const claimSQL = `
 		worker_id = $1,
 		started_at = now(),
 		updated_at = now(),
-		last_error = NULL
+		completed_at = NULL,
+		last_error = NULL,
+		failure_kind = NULL
 	WHERE id = (
 		SELECT id FROM jobs
-		WHERE status = 'queued' AND scheduled_at <= now() AND attempt_count < max_attempts
+		WHERE status IN ('queued','retrying') AND scheduled_at <= now() AND attempt_count < max_attempts
 		ORDER BY priority DESC, scheduled_at, created_at, id
 		LIMIT 1
 		FOR UPDATE SKIP LOCKED
@@ -52,42 +54,70 @@ func (s *Store) Claim(ctx context.Context, workerID string) (*jobs.Claim, error)
 	return &c, nil
 }
 
-// Finish records the outcome of a claimed job. It writes only while the job is
-// still running under the same claim, and otherwise returns ErrClaimLost.
-// Repeating a call that already succeeded returns nil, so it is safe to retry
-// after a lost reply.
-func (s *Store) Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) error {
-	if !jobs.CanTransition(jobs.StatusRunning, o.Status) {
-		return fmt.Errorf("invalid outcome status %q", o.Status)
+// The status and retry time are derived inside the update, so the decision uses
+// the row's current attempt count. A failed attempt is logged in the same
+// statement.
+const finishSQL = `
+	WITH done AS (
+		UPDATE jobs SET
+			status = CASE
+				WHEN $3::text = 'succeeded' THEN 'succeeded'
+				WHEN $6::text = 'permanent' THEN 'failed'
+				WHEN attempt_count < max_attempts THEN 'retrying'
+				ELSE 'dead_lettered' END,
+			scheduled_at = CASE
+				WHEN $3::text = 'failed' AND $6::text <> 'permanent' AND attempt_count < max_attempts
+				THEN now() + make_interval(secs => $7::float8) ELSE scheduled_at END,
+			completed_at = CASE
+				WHEN $3::text = 'failed' AND $6::text <> 'permanent' AND attempt_count < max_attempts
+				THEN NULL ELSE now() END,
+			result = $4::jsonb, last_error = $5::text, failure_kind = $6::text, updated_at = now()
+		WHERE id = $1 AND claim_id = $2 AND status = 'running'
+		RETURNING id, status, attempt_count, worker_id
+	), logged AS (
+		INSERT INTO job_failures (job_id, attempt, kind, message, worker_id)
+		SELECT id, attempt_count, $6::text, $5::text, worker_id FROM done WHERE $6::text IS NOT NULL
+	)
+	SELECT status FROM done`
+
+// Finish records the outcome of a claimed job and returns the resulting status.
+// It writes only while the job is still running under the same claim, and
+// otherwise returns ErrClaimLost. Repeating a call that already succeeded
+// changes nothing, so it is safe to retry after a lost reply.
+func (s *Store) Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) (jobs.Status, error) {
+	var result, lastError, kind *string
+	switch o.Status {
+	case jobs.StatusSucceeded:
+		if o.Result != nil {
+			r := string(o.Result)
+			result = &r
+		}
+	case jobs.StatusFailed:
+		k := string(o.Kind)
+		if k == "" {
+			k = string(jobs.FailurePermanent)
+		}
+		lastError, kind = &o.Error, &k
+	default:
+		return "", fmt.Errorf("invalid outcome status %q", o.Status)
 	}
-	var result, lastError *string
-	if o.Status == jobs.StatusSucceeded && o.Result != nil {
-		r := string(o.Result)
-		result = &r
+	var status jobs.Status
+	err := s.pool.QueryRow(ctx, finishSQL, jobID, claimID, string(o.Status), result, lastError, kind,
+		o.RetryDelay.Seconds()).Scan(&status)
+	if err == nil {
+		return status, nil
 	}
-	if o.Status == jobs.StatusFailed {
-		lastError = &o.Error
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", classify(err)
 	}
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE jobs SET status = $3, result = $4, last_error = $5,
-			completed_at = now(), updated_at = now()
-		WHERE id = $1 AND claim_id = $2 AND status = 'running'`,
-		jobID, claimID, string(o.Status), result, lastError)
+	err = s.pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1 AND claim_id = $2
+		AND status <> 'running' AND failure_kind IS NOT DISTINCT FROM $3::text`,
+		jobID, claimID, kind).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", jobs.ErrClaimLost
+	}
 	if err != nil {
-		return classify(err)
+		return "", classify(err)
 	}
-	if tag.RowsAffected() == 1 {
-		return nil
-	}
-	var recorded bool
-	err = s.pool.QueryRow(ctx,
-		"SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1 AND claim_id = $2 AND status = $3)",
-		jobID, claimID, string(o.Status)).Scan(&recorded)
-	if err != nil {
-		return classify(err)
-	}
-	if !recorded {
-		return jobs.ErrClaimLost
-	}
-	return nil
+	return status, nil
 }

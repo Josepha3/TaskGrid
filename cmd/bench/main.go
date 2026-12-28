@@ -300,14 +300,14 @@ type auditStore struct {
 	ids []string
 }
 
-func (a *auditStore) Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) error {
-	err := a.Store.Finish(ctx, jobID, claimID, o)
+func (a *auditStore) Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) (jobs.Status, error) {
+	status, err := a.Store.Finish(ctx, jobID, claimID, o)
 	if err == nil || errors.Is(err, jobs.ErrClaimLost) {
 		a.mu.Lock()
 		a.ids = append(a.ids, jobID)
 		a.mu.Unlock()
 	}
-	return err
+	return status, err
 }
 
 func runChild(parent context.Context, slots int) error {
