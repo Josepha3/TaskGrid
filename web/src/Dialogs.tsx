@@ -175,8 +175,8 @@ export function NewJob({ onClose, onCreated }: { onClose: () => void; onCreated:
         </label>
         <div className="row">
           <label>
-            Priority (0 to 9)
-            <input name="priority" type="number" min="0" max="9" defaultValue="5" required />
+            Priority (0 to 10)
+            <input name="priority" type="number" min="0" max="10" defaultValue="5" required />
           </label>
           <label>
             Max attempts

@@ -93,3 +93,13 @@ func TestDashboardFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestStatsLifetimeGrowsWithCost(t *testing.T) {
+	for cost, want := range map[time.Duration]time.Duration{
+		time.Millisecond: 2 * time.Second, 300 * time.Millisecond: 6 * time.Second,
+	} {
+		if got := statsLifetime(cost); got != want {
+			t.Errorf("%v: %v", cost, got)
+		}
+	}
+}

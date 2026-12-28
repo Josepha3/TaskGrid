@@ -10,27 +10,32 @@ import (
 	"github.com/Josepha3/TaskGrid/internal/metrics"
 )
 
+// statsTTL is the shortest time statistics are reused. A slow query is reused
+// longer, so that reloading takes at most about 5% of one connection's time.
 const statsTTL = 2 * time.Second
+
+func statsLifetime(cost time.Duration) time.Duration { return max(statsTTL, 20*cost) }
 
 // statsCache keeps scrapes and dashboards from recounting the table each time.
 type statsCache struct {
 	mu    sync.Mutex
 	value jobs.Stats
-	read  time.Time
+	until time.Time
 	load  func(context.Context) (jobs.Stats, error)
 }
 
 func (c *statsCache) get(ctx context.Context) (jobs.Stats, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if time.Since(c.read) < statsTTL {
+	if time.Now().Before(c.until) {
 		return c.value, nil
 	}
+	began := time.Now()
 	v, err := c.load(ctx)
 	if err != nil {
 		return v, err
 	}
-	c.value, c.read = v, time.Now()
+	c.value, c.until = v, time.Now().Add(statsLifetime(time.Since(began)))
 	return v, nil
 }
 

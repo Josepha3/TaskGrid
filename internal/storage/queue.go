@@ -14,17 +14,37 @@ import (
 // claimSQL picks and marks one job in a single statement, which is its own
 // transaction. FOR UPDATE locks the chosen row until commit; SKIP LOCKED makes
 // every other claimer pass over it instead of waiting. A claimer arriving after
-// the commit re-checks status = 'queued' and no longer matches.
+// the commit re-checks the status and no longer matches. The sub-select must
+// stay a scalar "id = (...)" so that it runs exactly once.
 //
-// The sub-select must stay a scalar "id = (...)" so that it runs exactly once.
-const claimSQL = claimHead + `
-		ORDER BY priority DESC, scheduled_at, created_at, id` + claimTail
+// The highest priority goes first. The claim index is probed once per priority
+// level (0 to 10, fixed by a table constraint): a single scan ordered by
+// priority has to walk past every delayed job of a higher priority, so its cost
+// grows with the number of them.
+const claimSQL = claimUpdate + `
+		SELECT next.id FROM generate_series(10, 0, -1) AS level(p)
+		CROSS JOIN LATERAL (
+			SELECT id FROM jobs
+			WHERE status IN ('queued','retrying') AND priority = level.p::smallint
+				AND scheduled_at <= now() AND attempt_count < max_attempts
+			ORDER BY scheduled_at, created_at, id
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
+		) AS next
+		LIMIT 1
+	)
+	RETURNING ` + columns + `, claim_id::text`
 
-// claimOldestSQL ignores priority so that low-priority jobs cannot starve.
-const claimOldestSQL = claimHead + `
-		ORDER BY scheduled_at, created_at, id` + claimTail
+const claimOldestSQL = claimUpdate + `
+		SELECT id FROM jobs
+		WHERE status IN ('queued','retrying') AND scheduled_at <= now() AND attempt_count < max_attempts
+		ORDER BY scheduled_at, created_at, id
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED
+	)
+	RETURNING ` + columns + `, claim_id::text`
 
-const claimHead = `
+const claimUpdate = `
 	UPDATE jobs SET
 		status = 'running',
 		attempt_count = attempt_count + 1,
@@ -36,15 +56,7 @@ const claimHead = `
 		completed_at = NULL,
 		last_error = NULL,
 		failure_kind = NULL
-	WHERE id = (
-		SELECT id FROM jobs
-		WHERE status IN ('queued','retrying') AND scheduled_at <= now() AND attempt_count < max_attempts`
-
-const claimTail = `
-		LIMIT 1
-		FOR UPDATE SKIP LOCKED
-	)
-	RETURNING ` + columns + `, claim_id::text`
+	WHERE id = (`
 
 // Claim takes the next eligible job for workerID. It returns nil when there is
 // nothing to do. The claim is committed before Claim returns.

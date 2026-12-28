@@ -2,8 +2,13 @@
 // throwaway schema, so queued application jobs are never touched.
 //
 // Set BENCH_DATABASE_URL to a database whose role may CREATE schemas. Run with
-// -h for options. Each execution is recorded in memory by a benchmark-only
-// handler, which is how duplicate executions are detected.
+// -h for options. All workloads are synthetic. Scenarios:
+//
+//	throughput  drain a backlog of echo jobs with 1 or more worker processes
+//	backlog     time single operations against a large queue
+//	latency     end-to-end latency at a fixed submission rate
+//	submit      concurrent HTTP submission, including duplicate keys
+//	chaos       kill a worker, interrupt the database, exercise retries
 package main
 
 import (
@@ -18,7 +23,6 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
@@ -43,6 +47,11 @@ type config struct {
 }
 
 func main() {
+	scenario := flag.String("scenario", "throughput", "throughput, backlog, latency, submit or chaos")
+	sizes := flag.String("sizes", "10000,100000", "backlog: queue sizes")
+	rate := flag.Int("rate", 200, "latency: submissions per second")
+	seconds := flag.Int("seconds", 20, "latency: how long to submit")
+	record := flag.Bool("record", false, "internal: child records executions in the database")
 	jobCount := flag.Int("jobs", 1000, "jobs per run (at least 1000 for a comparable result)")
 	slots := flag.String("slots", "1,2,4,8", "slot counts to test in one process")
 	processes := flag.String("processes", "2x4,4x2", "extra PROCESSESxSLOTS runs; empty to skip")
@@ -54,9 +63,23 @@ func main() {
 
 	var err error
 	if *child > 0 {
-		err = runChild(ctx, *child)
+		err = runChild(ctx, *child, *record)
 	} else {
-		err = runAll(ctx, *jobCount, *slots, *processes)
+		err = withSchema(ctx, func(ctx context.Context, conn *pgx.Conn, dbURL string) error {
+			switch *scenario {
+			case "throughput":
+				return runThroughput(ctx, dbURL, *jobCount, *slots, *processes)
+			case "backlog":
+				return runBacklog(ctx, conn, dbURL, *sizes)
+			case "latency":
+				return runLatency(ctx, conn, dbURL, *rate, *seconds)
+			case "submit":
+				return runSubmit(ctx, conn, dbURL, *jobCount)
+			case "chaos":
+				return runChaos(ctx, conn, dbURL, *jobCount)
+			}
+			return fmt.Errorf("unknown scenario %q", *scenario)
+		})
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
@@ -88,14 +111,8 @@ func parseConfigs(slots, processes string) ([]config, error) {
 	return out, nil
 }
 
-func runAll(ctx context.Context, jobCount int, slots, processes string) (err error) {
-	configs, err := parseConfigs(slots, processes)
-	if err != nil {
-		return err
-	}
-	if jobCount < 1 {
-		return errors.New("-jobs must be positive")
-	}
+// withSchema runs fn against a freshly migrated schema and drops it afterwards.
+func withSchema(ctx context.Context, fn func(context.Context, *pgx.Conn, string) error) (err error) {
 	base := os.Getenv("BENCH_DATABASE_URL")
 	u, perr := url.Parse(base)
 	if base == "" || perr != nil {
@@ -139,9 +156,26 @@ func runAll(ctx context.Context, jobCount int, slots, processes string) (err err
 	}
 	fmt.Printf("environment: %s/%s, %d logical CPUs, %s, %s, PostgreSQL %s, synchronous_commit=%s\n",
 		runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), cpuModel(), runtime.Version(), version, syncCommit)
-	fmt.Printf("workload: %d echo jobs per run, poll interval %s, DB pool per process = min(slots+1, 10)\n\n", jobCount, pollInterval)
-	fmt.Println("procs x slots | submitted | succeeded | failed | remaining | duplicates | submit s | process s | jobs/s | speedup")
-	fmt.Println("--------------|-----------|-----------|--------|-----------|------------|----------|-----------|--------|--------")
+	sconn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sconn.Close(context.Background()) }()
+	return fn(ctx, sconn, dbURL)
+}
+
+func runThroughput(ctx context.Context, dbURL string, jobCount int, slots, processes string) error {
+	configs, err := parseConfigs(slots, processes)
+	if err != nil {
+		return err
+	}
+	if jobCount < 1 {
+		return errors.New("-jobs must be positive")
+	}
+	fmt.Printf("workload: %d echo jobs per run, seeded with one SQL insert, poll interval %s, DB pool per process = min(slots+1, 10)\n", jobCount, pollInterval)
+	fmt.Print("run ms columns: claim to saved outcome, per job (p50/p95/p99)\n\n")
+	fmt.Println("procs x slots | jobs | succeeded | failed | remaining | duplicates | process s | jobs/s | speedup | run ms")
+	fmt.Println("--------------|------|-----------|--------|-----------|------------|-----------|--------|---------|-------")
 
 	var baseline float64
 	for _, c := range configs {
@@ -157,9 +191,9 @@ func runAll(ctx context.Context, jobCount int, slots, processes string) (err err
 		if baseline > 0 {
 			speedup = fmt.Sprintf("%.2fx", rate/baseline)
 		}
-		fmt.Printf("%13s | %9d | %9d | %6d | %9d | %10d | %8.2f | %9.2f | %6.0f | %s\n",
+		fmt.Printf("%13s | %d | %d | %d | %d | %d | %.2f | %.0f | %s | %s\n",
 			fmt.Sprintf("%d x %d", c.processes, c.slots), jobCount, r.succeeded, r.failed, r.remaining,
-			r.duplicates, r.submit.Seconds(), r.process.Seconds(), rate, speedup)
+			r.duplicates, r.process.Seconds(), rate, speedup, r.runMS)
 		if r.succeeded != jobCount || r.duplicates != 0 || r.executed != jobCount {
 			return fmt.Errorf("%dx%d: run was not clean (%d distinct executions)", c.processes, c.slots, r.executed)
 		}
@@ -169,7 +203,8 @@ func runAll(ctx context.Context, jobCount int, slots, processes string) (err err
 
 type result struct {
 	succeeded, failed, remaining, executed, duplicates int
-	submit, process                                    time.Duration
+	process                                            time.Duration
+	runMS                                              string
 }
 
 func openStore(ctx context.Context, dbURL string, slots int) (*storage.Store, error) {
@@ -187,76 +222,25 @@ func measure(ctx context.Context, dbURL string, c config, jobCount int) (result,
 		return r, err
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
-	if _, err := conn.Exec(ctx, "TRUNCATE jobs"); err != nil {
-		return r, err
-	}
 
-	store, err := openStore(ctx, dbURL, 8)
-	if err != nil {
-		return r, err
-	}
-	began := time.Now()
-	for i := range jobCount {
-		n := jobs.NewJob{Type: "echo", Payload: json.RawMessage(`{"n":` + strconv.Itoa(i) + `}`), Priority: 5, MaxAttempts: 3}
-		if _, _, err := store.Create(ctx, n, ""); err != nil {
-			store.Close()
-			return r, fmt.Errorf("submit: %w", err)
-		}
-	}
-	r.submit = time.Since(began)
-	store.Close()
-	if _, err := conn.Exec(ctx, "ANALYZE jobs"); err != nil {
+	if err := seed(ctx, conn, jobCount); err != nil {
 		return r, err
 	}
 
 	// Workers connect first and start together, so startup is not timed.
-	exe, err := os.Executable()
+	procs, err := startChildren(ctx, dbURL, c, false)
+	defer killChildren(procs)
 	if err != nil {
 		return r, err
 	}
-	type process struct {
-		cmd *exec.Cmd
-		in  io.WriteCloser
-		out *bufio.Reader
-	}
-	var procs []process
-	defer func() {
-		for _, p := range procs {
-			if p.cmd.ProcessState == nil {
-				_ = p.cmd.Process.Kill()
-				_ = p.cmd.Wait()
-			}
-		}
-	}()
-	for range c.processes {
-		cmd := exec.CommandContext(ctx, exe, "-child-slots", strconv.Itoa(c.slots))
-		cmd.Env = append(os.Environ(), "BENCH_DATABASE_URL="+dbURL)
-		cmd.Stderr = os.Stderr
-		in, err := cmd.StdinPipe()
-		if err != nil {
-			return r, err
-		}
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			return r, err
-		}
-		if err := cmd.Start(); err != nil {
-			return r, err
-		}
-		p := process{cmd, in, bufio.NewReader(out)}
-		procs = append(procs, p)
-		if line, err := p.out.ReadString('\n'); err != nil || line != "ready\n" {
-			return r, fmt.Errorf("worker process did not become ready: %v", err)
-		}
-	}
 
-	began = time.Now()
+	began := time.Now()
 	for _, p := range procs {
 		if _, err := io.WriteString(p.in, "go\n"); err != nil {
 			return r, err
 		}
 	}
-	deadline := began.Add(5 * time.Minute)
+	deadline := began.Add(30 * time.Minute)
 	for {
 		if err := conn.QueryRow(ctx, "SELECT count(*) FROM jobs WHERE status IN ('queued','running')").Scan(&r.remaining); err != nil {
 			return r, err
@@ -264,7 +248,7 @@ func measure(ctx context.Context, dbURL string, c config, jobCount int) (result,
 		if r.remaining == 0 || time.Now().After(deadline) {
 			break
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	r.process = time.Since(began)
 
@@ -290,6 +274,10 @@ func measure(ctx context.Context, dbURL string, c config, jobCount int) (result,
 	}
 	err = conn.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status = 'succeeded'),
 		count(*) FILTER (WHERE status = 'failed') FROM jobs`).Scan(&r.succeeded, &r.failed)
+	if err != nil {
+		return r, err
+	}
+	r.runMS, err = percentiles(ctx, conn, "completed_at - started_at")
 	return r, err
 }
 
@@ -310,7 +298,7 @@ func (a *auditStore) Finish(ctx context.Context, jobID, claimID string, o jobs.O
 	return status, err
 }
 
-func runChild(parent context.Context, slots int) error {
+func runChild(parent context.Context, slots int, record bool) error {
 	store, err := openStore(parent, os.Getenv("BENCH_DATABASE_URL"), slots)
 	if err != nil {
 		return err
@@ -320,8 +308,19 @@ func runChild(parent context.Context, slots int) error {
 		return err
 	}
 	audit := &auditStore{Store: store}
+	registry := handlers.Builtin(time.Minute)
+	lease := 30 * time.Second
+	if record {
+		lease = chaosLease
+		closeDB, err := recordingHandlers(parent, registry)
+		if err != nil {
+			return err
+		}
+		defer closeDB()
+	}
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	engine := worker.New(audit, handlers.Builtin(time.Second), log, worker.Options{
+	engine := worker.New(audit, registry, log, worker.Options{
+		Lease: lease, RetryBase: 50 * time.Millisecond, RetryMax: 200 * time.Millisecond,
 		ID: fmt.Sprintf("bench-%d", os.Getpid()), Concurrency: slots, PollInterval: pollInterval,
 		JobTimeout: 10 * time.Second, ShutdownGrace: 10 * time.Second, FinalizeTimeout: 5 * time.Second,
 		DBTimeout: 16 * time.Second, MaxBackoff: time.Second,
