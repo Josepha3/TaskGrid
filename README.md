@@ -137,7 +137,7 @@ Worker:
 | `WORKER_POLL_INTERVAL` | 500ms | idle wait per slot |
 | `WORKER_JOB_TIMEOUT` | 30s | upper limit for one attempt |
 | `WORKER_SHUTDOWN_TIMEOUT` | 20s | time active jobs get after SIGTERM |
-| `WORKER_LEASE_DURATION` | 30s | how long a silent worker keeps a job |
+| `WORKER_LEASE_DURATION` | 30s | how long a silent worker keeps a job. Renewals get a quarter of it, so a few seconds or less risks false recovery on slow storage |
 | `WORKER_RETRY_BASE_DELAY`, `WORKER_RETRY_MAX_DELAY` | 1s, 5m | backoff |
 | `WORKER_FAIRNESS_INTERVAL` | 10 | every Nth claim takes the oldest job; 0 is strict priority |
 | `WORKER_METRICS_ADDR` | empty | serve `/metrics` here (`:9090` in Compose) |
@@ -191,7 +191,8 @@ Intended for a trusted network. Ports are bound to loopback.
   and add TLS in front, before exposing the API.
 - Cross-site browser requests that change state are refused. This does not stop
   DNS rebinding on an API without a token.
-- Containers run as an unprivileged user, read-only, without capabilities.
+- The API, worker and migration containers run as an unprivileged user,
+  read-only, without capabilities. PostgreSQL and Redis are stock images.
 - Payloads and results are stored unencrypted. PostgreSQL and Redis traffic
   inside Compose is unencrypted, and Redis has no password.
 

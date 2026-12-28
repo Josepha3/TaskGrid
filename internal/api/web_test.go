@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -101,5 +103,26 @@ func TestStatsLifetimeGrowsWithCost(t *testing.T) {
 		if got := statsLifetime(cost); got != want {
 			t.Errorf("%v: %v", cost, got)
 		}
+	}
+}
+
+func TestStatsFailuresAreCachedAndDetached(t *testing.T) {
+	calls := 0
+	c := &statsCache{load: func(ctx context.Context) (jobs.Stats, error) {
+		calls++
+		if ctx.Err() != nil {
+			t.Error("load inherited the request's cancellation")
+		}
+		return jobs.Stats{}, jobs.ErrUnavailable
+	}}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 3 {
+		if _, err := c.get(gone); !errors.Is(err, jobs.ErrUnavailable) {
+			t.Fatal(err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("loaded %d times", calls)
 	}
 }

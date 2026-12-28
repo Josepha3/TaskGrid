@@ -46,8 +46,10 @@ func (s *Store) Stats(ctx context.Context) (jobs.Stats, error) {
 		SELECT b.t,
 			count(j.id) FILTER (WHERE j.status = 'succeeded'),
 			count(j.id) FILTER (WHERE j.status IN ('failed','dead_lettered')),
-			COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000), 0),
-			COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000), 0)
+			COALESCE(percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000)
+				FILTER (WHERE j.status IN ('succeeded','failed','dead_lettered') AND j.failure_kind IS DISTINCT FROM 'lease_expired'), 0),
+			COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM j.completed_at - j.started_at)::float8 * 1000)
+				FILTER (WHERE j.status IN ('succeeded','failed','dead_lettered') AND j.failure_kind IS DISTINCT FROM 'lease_expired'), 0)
 		FROM b LEFT JOIN jobs j ON j.completed_at >= b.t AND j.completed_at < b.t + make_interval(secs => $1)
 		GROUP BY b.t ORDER BY b.t`, statsBucketSeconds, statsBuckets)
 	if err != nil {
@@ -65,6 +67,7 @@ func (s *Store) Stats(ctx context.Context) (jobs.Stats, error) {
 			percentile_cont(ARRAY[0.5,0.95,0.99]) WITHIN GROUP (ORDER BY GREATEST(EXTRACT(EPOCH FROM started_at - scheduled_at), 0)::float8 * 1000)
 		FROM (SELECT started_at, completed_at, scheduled_at FROM jobs
 			WHERE completed_at > now() - interval '5 minutes' AND started_at IS NOT NULL
+				AND status IN ('succeeded','failed','dead_lettered') AND failure_kind IS DISTINCT FROM 'lease_expired'
 			ORDER BY completed_at DESC LIMIT 10000) recent`).Scan(&exec, &wait)
 	if err != nil {
 		return out, classify(err)

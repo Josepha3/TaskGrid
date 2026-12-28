@@ -12,7 +12,10 @@ import (
 
 // statsTTL is the shortest time statistics are reused. A slow query is reused
 // longer, so that reloading takes at most about 5% of one connection's time.
-const statsTTL = 2 * time.Second
+const (
+	statsTTL     = 2 * time.Second
+	statsTimeout = 10 * time.Second
+)
 
 func statsLifetime(cost time.Duration) time.Duration { return max(statsTTL, 20*cost) }
 
@@ -20,6 +23,7 @@ func statsLifetime(cost time.Duration) time.Duration { return max(statsTTL, 20*c
 type statsCache struct {
 	mu    sync.Mutex
 	value jobs.Stats
+	err   error
 	until time.Time
 	load  func(context.Context) (jobs.Stats, error)
 }
@@ -28,15 +32,17 @@ func (c *statsCache) get(ctx context.Context) (jobs.Stats, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if time.Now().Before(c.until) {
-		return c.value, nil
+		return c.value, c.err
 	}
 	began := time.Now()
-	v, err := c.load(ctx)
-	if err != nil {
-		return v, err
-	}
-	c.value, c.until = v, time.Now().Add(statsLifetime(time.Since(began)))
-	return v, nil
+	// Others wait for this result, so one client leaving must not abort it.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statsTimeout)
+	defer cancel()
+	c.value, c.err = c.load(ctx)
+	// A failure is kept too, so that a query too slow to finish is not rerun
+	// by every request.
+	c.until = time.Now().Add(statsLifetime(time.Since(began)))
+	return c.value, c.err
 }
 
 type apiMetrics struct {
@@ -56,8 +62,8 @@ func newAPIMetrics() *apiMetrics {
 	m.depth = r.Gauge("taskgrid_jobs", "Jobs by status, cluster wide.", "status")
 	m.oldest = r.Gauge("taskgrid_oldest_waiting_seconds", "Age of the longest-waiting due job.")
 	m.workers = r.Gauge("taskgrid_workers", "Registered workers by status.", "status")
-	m.slots = r.Gauge("taskgrid_worker_slots", "Slots of active workers.")
-	m.activeJobs = r.Gauge("taskgrid_worker_active_jobs", "Jobs reported running by active workers.")
+	m.slots = r.Gauge("taskgrid_cluster_slots", "Slots of registered workers, cluster wide.")
+	m.activeJobs = r.Gauge("taskgrid_cluster_active_jobs", "Jobs reported running by workers, cluster wide.")
 	return m
 }
 

@@ -140,8 +140,10 @@ func TestKilledWorkerJobIsRecovered(t *testing.T) {
 	dbURL := newSchema(t)
 	s := openStore(t, dbURL)
 	bin := buildWorker(t)
-	fast := []string{"WORKER_LEASE_DURATION=1s", "WORKER_RETRY_BASE_DELAY=50ms"}
-	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":1500}}`).ID
+	// The job outlasts the lease, so the replacement must renew it. A much
+	// shorter lease leaves too little time per renewal on a slow disk.
+	fast := []string{"WORKER_LEASE_DURATION=3s", "WORKER_RETRY_BASE_DELAY=50ms"}
+	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":4000}}`).ID
 	p := startWorker(t, bin, dbURL, fast...)
 	first := await(t, s, id, jobs.StatusRunning)
 	if err := p.cmd.Process.Kill(); err != nil {
@@ -151,9 +153,9 @@ func TestKilledWorkerJobIsRecovered(t *testing.T) {
 
 	replacement := startWorker(t, bin, dbURL, fast...)
 	j := await(t, s, id, jobs.StatusSucceeded)
-	replacement.stop(t)
+	log := replacement.stop(t)
 	if j.AttemptCount != 2 || *j.WorkerID == *first.WorkerID {
-		t.Fatalf("%+v", j)
+		t.Fatalf("attempts %d; failures %+v\n%s", j.AttemptCount, failures(t, s, id), log)
 	}
 	f := failures(t, s, id)
 	if len(f) != 1 || f[0].Kind != jobs.FailureLeaseExpired || *f[0].WorkerID != *first.WorkerID {

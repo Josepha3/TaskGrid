@@ -23,8 +23,8 @@ jobs:
     env:
       TEST_DATABASE_URL: postgres://ci:ci-only-not-a-secret@127.0.0.1:5432/ci?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - run: go mod verify
@@ -33,7 +33,7 @@ jobs:
       - run: CGO_ENABLED=1 go test -race -count=1 -tags integration ./...
       - name: Known vulnerabilities
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
       - name: Benchmark tool smoke test
         env:
@@ -58,11 +58,11 @@ jobs:
           --health-cmd "pg_isready -h 127.0.0.1 -U ci" --health-interval 3s
           --health-timeout 3s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -76,7 +76,7 @@ jobs:
   docker:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: make up WORKERS=3
       - run: make verify
       - name: Monitoring profile

@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -45,6 +46,14 @@ func TestStatsAndMetrics(t *testing.T) {
 	}
 	if st.ExecutionMS.P99 < 15 || st.ExecutionMS.P50 > st.ExecutionMS.P99 {
 		t.Errorf("latency: %+v", st.ExecutionMS)
+	}
+
+	// A job cancelled while waiting to retry did not execute for that long.
+	e.sql(`INSERT INTO jobs (type, payload, status, attempt_count, started_at, completed_at, last_error)
+		VALUES ('echo', '{}', 'cancelled', 1, now() - interval '10 minutes', now(), 'x')`)
+	after, err := s.Stats(context.Background())
+	if err != nil || after.ExecutionMS.P99 > 60_000 {
+		t.Errorf("cancelled job counted as execution: %+v %v", after.ExecutionMS, err)
 	}
 
 	r = e.do("GET", "/metrics", "", nil)

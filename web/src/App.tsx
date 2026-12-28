@@ -116,7 +116,7 @@ export function App() {
         </section>
       </div>
 
-      {open && <JobDetail key={open} id={open} onClose={() => setOpen("")} onNotice={setNotice} />}
+      {open && <JobDetail key={open} id={open} onClose={() => setOpen("")} />}
       {adding && (
         <NewJob
           onClose={() => setAdding(false)}

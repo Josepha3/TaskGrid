@@ -25,3 +25,5 @@ Stop old API and worker processes before migrating (see the README). Migrations
 ### Fixed during review
 - A partitioned worker could keep running a job past its lease.
 - Claims slowed down in proportion to delayed higher-priority jobs.
+- Cancelled retries were counted in execution latency; failed statistics
+  queries were not cached.

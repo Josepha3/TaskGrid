@@ -23,17 +23,19 @@ function Modal({ label, className, onClose, children }: { label: string; classNa
   );
 }
 
-export function JobDetail({ id, onClose, onNotice }: { id: string; onClose: () => void; onNotice: (m: string) => void }) {
+export function JobDetail({ id, onClose }: { id: string; onClose: () => void }) {
+  const [done, setDone] = useState("");
   const job = usePolled<Job>(`/api/v1/jobs/${id}`, 1500);
   const failures = usePolled<{ failures: Failure[] }>(`/api/v1/jobs/${id}/failures`, 1500);
   const [problem, setProblem] = useState("");
   const j = job.data;
 
-  const act = async (action: "cancel" | "retry", done: string) => {
+  const act = async (action: "cancel" | "retry", message: string) => {
     setProblem("");
+    setDone("");
     try {
       await api(`/api/v1/jobs/${id}/${action}`, { method: "POST" });
-      onNotice(done);
+      setDone(message);
       job.refresh();
     } catch (e) {
       setProblem((e as Error).message);
@@ -44,6 +46,7 @@ export function JobDetail({ id, onClose, onNotice }: { id: string; onClose: () =
     <Modal label={`Job ${id.slice(0, 8)}`} className="drawer" onClose={onClose}>
       {job.error && <p className="error">{job.error.message}</p>}
       {problem && <p className="error">{problem}</p>}
+      <p role="status">{done}</p>
       {j && (
         <>
           <p>
@@ -123,6 +126,9 @@ export function NewJob({ onClose, onCreated }: { onClose: () => void; onCreated:
   // One key per form, so that pressing the button twice cannot add two jobs.
   const key = useRef(Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""));
 
+  // Kept with the key: a resent delayed job must have the same time.
+  const due = useRef({ delay: 0, at: "" });
+
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setProblem("");
@@ -137,7 +143,10 @@ export function NewJob({ onClose, onCreated }: { onClose: () => void; onCreated:
     body.priority = Number(form.get("priority"));
     body.max_attempts = Number(form.get("attempts"));
     const delay = Number(form.get("delay"));
-    if (delay > 0) body.scheduled_at = new Date(Date.now() + delay * 1000).toISOString();
+    if (delay > 0) {
+      if (due.current.delay !== delay) due.current = { delay, at: new Date(Date.now() + delay * 1000).toISOString() };
+      body.scheduled_at = due.current.at;
+    }
     setSending(true);
     try {
       const job = await api<Job>("/api/v1/jobs", {
