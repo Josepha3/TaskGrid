@@ -46,6 +46,9 @@ func (f *fakeStore) ClaimOldest(ctx context.Context, w string, l time.Duration) 
 	return f.Claim(ctx, w, l)
 }
 
+func (f *fakeStore) Beat(context.Context, jobs.WorkerInfo, time.Duration) error { return nil }
+func (f *fakeStore) Deregister(context.Context, string) error                   { return nil }
+
 func (f *fakeStore) Recover(context.Context, int) (int64, error) { return 0, nil }
 
 func (f *fakeStore) Claim(context.Context, string, time.Duration) (*jobs.Claim, error) {

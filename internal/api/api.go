@@ -25,6 +25,7 @@ type Store interface {
 	RequeueDeadLetters(ctx context.Context, jobType string, limit int) (int64, error)
 	Failures(ctx context.Context, id string) ([]jobs.Failure, error)
 	Ready(ctx context.Context) error
+	Workers(ctx context.Context) ([]jobs.WorkerInfo, error)
 	QueueDepth(ctx context.Context, limit int) (int, error)
 	HasKey(ctx context.Context, key string) (bool, error)
 }
@@ -73,6 +74,7 @@ func New(o Options) http.Handler {
 	route("/api/v1/jobs/{id}/retry", map[string]http.HandlerFunc{"POST": s.retry}, "POST")
 	route("/api/v1/jobs/{id}/failures", map[string]http.HandlerFunc{"GET": s.failures}, "GET, HEAD")
 	route("/api/v1/dead-letters/retry", map[string]http.HandlerFunc{"POST": s.retryDeadLetters}, "POST")
+	route("/api/v1/workers", map[string]http.HandlerFunc{"GET": s.workers}, "GET, HEAD")
 	route("/health/live", map[string]http.HandlerFunc{"GET": s.live}, "GET, HEAD")
 	route("/health/ready", map[string]http.HandlerFunc{"GET": s.ready}, "GET, HEAD")
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
@@ -266,6 +268,18 @@ func (s *server) retryDeadLetters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"requeued": n})
+}
+
+func (s *server) workers(w http.ResponseWriter, r *http.Request) {
+	items, err := s.Store.Workers(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []jobs.WorkerInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workers": items})
 }
 
 func pathID(w http.ResponseWriter, r *http.Request) (string, bool) {

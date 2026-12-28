@@ -187,5 +187,8 @@ func (s *Store) Recover(ctx context.Context, limit int) (int64, error) {
 	if err != nil {
 		return 0, classify(err)
 	}
+	if _, err := s.pool.Exec(ctx, "DELETE FROM workers WHERE expires_at < now() - interval '1 hour'"); err != nil {
+		return n, classify(err)
+	}
 	return n, nil
 }

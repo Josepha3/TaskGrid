@@ -24,6 +24,8 @@ import (
 type Store interface {
 	Claim(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error)
 	ClaimOldest(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error)
+	Beat(ctx context.Context, w jobs.WorkerInfo, ttl time.Duration) error
+	Deregister(ctx context.Context, id string) error
 	Renew(ctx context.Context, claimIDs []string, lease time.Duration) ([]string, error)
 	Recover(ctx context.Context, limit int) (int64, error)
 	Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) (jobs.Status, error)
@@ -113,6 +115,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	// their leases.
 	beatCtx, stopBeat := context.WithCancel(writeCtx)
 	beatDone := make(chan struct{})
+	e.announce(beatCtx, false)
 	go func() { defer close(beatDone); e.heartbeat(beatCtx, ctx) }()
 	defer func() { stopBeat(); <-beatDone }()
 
@@ -126,8 +129,11 @@ func (e *Engine) Run(ctx context.Context) error {
 	<-ctx.Done()
 	e.log.Info("stopping", "active_jobs", e.active.Load(), "grace", e.opts.ShutdownGrace.String())
 
+	e.announce(writeCtx, true)
+
 	select {
 	case <-done:
+		e.deregister(writeCtx, stopBeat, beatDone)
 		return nil
 	case <-time.After(e.opts.ShutdownGrace):
 	}
@@ -136,6 +142,7 @@ func (e *Engine) Run(ctx context.Context) error {
 
 	select {
 	case <-done:
+		e.deregister(writeCtx, stopBeat, beatDone)
 		return nil
 	case <-time.After(e.opts.FinalizeTimeout):
 	}
@@ -228,9 +235,34 @@ func (e *Engine) heartbeat(ctx, stop context.Context) {
 		case <-t.C:
 		}
 		e.renew(ctx)
+		e.announce(ctx, stop.Err() != nil)
 		if stop.Err() == nil {
 			e.recover(ctx)
 		}
+	}
+}
+
+// announce refreshes the registry entry. Failures only affect visibility.
+func (e *Engine) announce(ctx context.Context, draining bool) {
+	ctx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, e.opts.Lease/3))
+	defer cancel()
+	err := e.store.Beat(ctx, jobs.WorkerInfo{
+		ID: e.opts.ID, Concurrency: e.opts.Concurrency, ActiveJobs: int(e.active.Load()),
+		JobTypes: e.registry.Types(), Draining: draining,
+	}, e.opts.Lease)
+	if err != nil {
+		e.log.Warn("worker heartbeat failed", "error", err)
+	}
+}
+
+// deregister stops the heartbeat first so that it cannot re-register.
+func (e *Engine) deregister(ctx context.Context, stopBeat context.CancelFunc, beatDone <-chan struct{}) {
+	stopBeat()
+	<-beatDone
+	ctx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, 2*time.Second))
+	defer cancel()
+	if err := e.store.Deregister(ctx, e.opts.ID); err != nil {
+		e.log.Warn("deregistration failed", "error", err)
 	}
 }
 
