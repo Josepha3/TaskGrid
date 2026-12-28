@@ -131,7 +131,7 @@ func TestCancelNonQueuedStates(t *testing.T) {
 		// No API produces these states yet, so set them directly.
 		// The extra columns satisfy the lifecycle constraints added in 0002.
 		e.sql(`UPDATE jobs SET status = $1, claim_id = gen_random_uuid(), worker_id = 'test',
-			started_at = now(), last_error = 'x',
+			started_at = now(), lease_expires_at = now(), last_error = 'x',
 			completed_at = CASE WHEN $1 IN ('succeeded','failed','dead_lettered') THEN now() END
 			WHERE id = $2`, string(status), id)
 		e.expect(e.do("POST", "/api/v1/jobs/"+id+"/cancel", "", nil), 409)

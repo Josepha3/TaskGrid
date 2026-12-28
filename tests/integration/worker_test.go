@@ -100,7 +100,7 @@ func await(t *testing.T, s *storage.Store, id string, want jobs.Status) jobs.Job
 
 func claim(t *testing.T, s *storage.Store, id string) *jobs.Claim {
 	t.Helper()
-	c, err := s.Claim(context.Background(), id)
+	c, err := s.Claim(context.Background(), id, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +231,7 @@ func TestConcurrentClaimsAreUnique(t *testing.T) {
 	for i := range 30 {
 		wg.Go(func() {
 			for {
-				c, err := stores[i%3].Claim(context.Background(), "w")
+				c, err := stores[i%3].Claim(context.Background(), "w", time.Minute)
 				if err != nil {
 					t.Error(err)
 					return
@@ -292,7 +292,7 @@ func TestCancelVersusClaimRace(t *testing.T) {
 		var claimErr, cancelErr error
 		var wg sync.WaitGroup
 		start := make(chan struct{})
-		wg.Go(func() { <-start; c, claimErr = s.Claim(context.Background(), "w") })
+		wg.Go(func() { <-start; c, claimErr = s.Claim(context.Background(), "w", time.Minute) })
 		wg.Go(func() { <-start; _, cancelErr = s.Cancel(context.Background(), id) })
 		close(start)
 		wg.Wait()
@@ -382,7 +382,7 @@ func TestUpgradeFromPhase1(t *testing.T) {
 	e.sql(`INSERT INTO jobs (type, payload, status, completed_at) VALUES ('echo', '{}', 'cancelled', now())`)
 
 	applied, err := storage.Migrate(ctx, dbURL, migrations.FS)
-	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql", "0003_retries_dead_letter.sql"}) {
+	if err != nil || !slices.Equal(applied, []string{"0002_worker_execution.sql", "0003_retries_dead_letter.sql", "0004_leases.sql"}) {
 		t.Fatalf("applied %v: %v", applied, err)
 	}
 	s := openStore(t, dbURL)

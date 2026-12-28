@@ -26,9 +26,25 @@ type fakeStore struct {
 	claims    atomic.Int64
 	claimErr  error
 	finishErr []error // returned in order before succeeding
+	renewErr  error
+	revoked   bool
 }
 
-func (f *fakeStore) Claim(context.Context, string) (*jobs.Claim, error) {
+func (f *fakeStore) Renew(_ context.Context, ids []string, _ time.Duration) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return nil, f.renewErr
+	}
+	if f.revoked {
+		return nil, nil
+	}
+	return ids, nil
+}
+
+func (f *fakeStore) Recover(context.Context, int) (int64, error) { return 0, nil }
+
+func (f *fakeStore) Claim(context.Context, string, time.Duration) (*jobs.Claim, error) {
 	f.claims.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -249,5 +265,29 @@ func TestSanitize(t *testing.T) {
 	}
 	if sanitize("  ") != "job failed" {
 		t.Error("blank message")
+	}
+}
+
+// A handler is cancelled when its lease is taken away, and also when the
+// database cannot be reached for long enough that it may have been.
+func TestLostLeaseCancelsHandler(t *testing.T) {
+	for name, f := range map[string]*fakeStore{
+		"revoked":     {revoked: true},
+		"unreachable": {renewErr: jobs.ErrUnavailable},
+	} {
+		f.queue = queued("hang")
+		r := handlers.NewRegistry()
+		r.Register("hang", func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		o := options()
+		o.JobTimeout, o.Lease = time.Minute, 150*time.Millisecond
+		stop := start(f, r, o)
+		waitFor(t, func() bool { return len(f.done()) == 1 })
+		_ = stop()
+		if got := f.done()[0]; got.Kind != jobs.FailureLeaseExpired {
+			t.Errorf("%s: %+v", name, got)
+		}
 	}
 }

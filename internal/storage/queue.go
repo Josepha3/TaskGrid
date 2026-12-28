@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -22,6 +23,7 @@ const claimSQL = `
 		attempt_count = attempt_count + 1,
 		claim_id = gen_random_uuid(),
 		worker_id = $1,
+		lease_expires_at = now() + make_interval(secs => $2::float8),
 		started_at = now(),
 		updated_at = now(),
 		completed_at = NULL,
@@ -40,11 +42,11 @@ const claimSQL = `
 // nothing to do. The claim is committed before Claim returns.
 //
 // If the connection is lost around the commit, the job can be left running
-// with no one executing it; Phase 2 has no recovery for that.
-func (s *Store) Claim(ctx context.Context, workerID string) (*jobs.Claim, error) {
+// with no one executing it until its lease expires and Recover returns it.
+func (s *Store) Claim(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error) {
 	var c jobs.Claim
 	var err error
-	c.Job, err = scanJob(s.pool.QueryRow(ctx, claimSQL, workerID), &c.ClaimID)
+	c.Job, err = scanJob(s.pool.QueryRow(ctx, claimSQL, workerID, lease.Seconds()), &c.ClaimID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -120,4 +122,53 @@ func (s *Store) Finish(ctx context.Context, jobID, claimID string, o jobs.Outcom
 		return "", classify(err)
 	}
 	return status, nil
+}
+
+// Renew extends the leases of the given claims and returns the claim ids that
+// are still owned. A claim that is missing from the result has been recovered
+// by another process.
+func (s *Store) Renew(ctx context.Context, claimIDs []string, lease time.Duration) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		UPDATE jobs SET lease_expires_at = now() + make_interval(secs => $2::float8)
+		WHERE claim_id = ANY($1::uuid[]) AND status = 'running'
+		RETURNING claim_id::text`, claimIDs, lease.Seconds())
+	if err != nil {
+		return nil, classify(err)
+	}
+	owned, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, classify(err)
+	}
+	return owned, nil
+}
+
+// Recover releases up to limit running jobs whose lease has expired: they are
+// retried, or dead-lettered when no attempts remain. Any number of processes
+// may call it; SKIP LOCKED gives each expired job to exactly one of them.
+// Clearing claim_id fences off the previous owner.
+func (s *Store) Recover(ctx context.Context, limit int) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx, `
+		WITH expired AS (
+			SELECT id, worker_id FROM jobs
+			WHERE status = 'running' AND lease_expires_at < now()
+			ORDER BY lease_expires_at LIMIT $1 FOR UPDATE SKIP LOCKED
+		), released AS (
+			UPDATE jobs j SET
+				status = CASE WHEN j.attempt_count < j.max_attempts THEN 'retrying' ELSE 'dead_lettered' END,
+				completed_at = CASE WHEN j.attempt_count < j.max_attempts THEN NULL ELSE now() END,
+				scheduled_at = now(), updated_at = now(), claim_id = NULL,
+				failure_kind = 'lease_expired',
+				last_error = 'worker stopped renewing its lease'
+			FROM expired e WHERE j.id = e.id
+			RETURNING j.id, j.attempt_count, e.worker_id
+		), logged AS (
+			INSERT INTO job_failures (job_id, attempt, kind, message, worker_id)
+			SELECT id, attempt_count, 'lease_expired', 'worker stopped renewing its lease', worker_id FROM released
+		)
+		SELECT count(*) FROM released`, limit).Scan(&n)
+	if err != nil {
+		return 0, classify(err)
+	}
+	return n, nil
 }

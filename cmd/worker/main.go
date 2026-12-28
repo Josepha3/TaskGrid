@@ -71,9 +71,11 @@ func run(args []string) error {
 		ShutdownGrace:   cfg.ShutdownTimeout,
 		FinalizeTimeout: 5 * time.Second,
 		DBTimeout:       statementTimeout + cfg.DBConnectTimeout + time.Second,
-		MaxBackoff:      15 * time.Second,
-		RetryBase:       cfg.RetryBaseDelay,
-		RetryMax:        cfg.RetryMaxDelay,
+		// Renewal and recovery share the pool with the slots.
+		MaxBackoff: 15 * time.Second,
+		RetryBase:  cfg.RetryBaseDelay,
+		RetryMax:   cfg.RetryMaxDelay,
+		Lease:      cfg.Lease,
 	})
 	log.Info("worker started", "worker_id", id, "concurrency", cfg.Concurrency, "job_types", registry.Types())
 	context.AfterFunc(ctx, stop) // a second signal kills the process

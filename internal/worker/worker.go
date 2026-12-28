@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,7 +22,9 @@ import (
 
 // Store is the queue persistence the engine needs.
 type Store interface {
-	Claim(ctx context.Context, workerID string) (*jobs.Claim, error)
+	Claim(ctx context.Context, workerID string, lease time.Duration) (*jobs.Claim, error)
+	Renew(ctx context.Context, claimIDs []string, lease time.Duration) ([]string, error)
+	Recover(ctx context.Context, limit int) (int64, error)
 	Finish(ctx context.Context, jobID, claimID string, o jobs.Outcome) (jobs.Status, error)
 }
 
@@ -43,6 +46,10 @@ type Options struct {
 	// Retry delays grow from RetryBase, doubling up to RetryMax.
 	RetryBase time.Duration
 	RetryMax  time.Duration
+	// Lease is how long a claim survives without renewal. It is renewed three
+	// times per lease, and expired leases of any worker are recovered just as
+	// often.
+	Lease time.Duration
 }
 
 const maxErrorRunes = 1000
@@ -50,6 +57,7 @@ const maxErrorRunes = 1000
 var (
 	errJobTimeout = errors.New("job timeout")
 	errShutdown   = errors.New("worker shutdown")
+	errLeaseLost  = errors.New("lease lost")
 )
 
 // Engine runs jobs. Create one with New and call Run once.
@@ -59,6 +67,15 @@ type Engine struct {
 	registry *handlers.Registry
 	log      *slog.Logger
 	active   atomic.Int64
+
+	mu       sync.Mutex
+	inFlight map[string]*execution // by claim id
+}
+
+type execution struct {
+	cancel context.CancelCauseFunc
+	// renewed is when the lease was last known to be extended.
+	renewed time.Time
 }
 
 // New returns an Engine.
@@ -69,7 +86,11 @@ func New(store Store, registry *handlers.Registry, log *slog.Logger, opts Option
 	if opts.RetryMax <= 0 {
 		opts.RetryMax = 5 * time.Minute
 	}
-	return &Engine{opts: opts, store: store, registry: registry, log: log.With("worker_id", opts.ID)}
+	if opts.Lease <= 0 {
+		opts.Lease = 30 * time.Second
+	}
+	return &Engine{opts: opts, store: store, registry: registry, log: log.With("worker_id", opts.ID),
+		inFlight: map[string]*execution{}}
 }
 
 // Run processes jobs until ctx is cancelled, then shuts down: no new claims,
@@ -82,6 +103,13 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer cancelJobs(nil)
 	writeCtx, cancelWrites := context.WithCancel(context.Background())
 	defer cancelWrites()
+
+	// The heartbeat outlives ctx: jobs finishing during shutdown still need
+	// their leases.
+	beatCtx, stopBeat := context.WithCancel(writeCtx)
+	beatDone := make(chan struct{})
+	go func() { defer close(beatDone); e.heartbeat(beatCtx, ctx) }()
+	defer func() { stopBeat(); <-beatDone }()
 
 	var wg sync.WaitGroup
 	for range e.opts.Concurrency {
@@ -117,7 +145,7 @@ func (e *Engine) slot(stop, jobCtx, writeCtx context.Context) {
 		// Not derived from stop: cancelling a claim mid-commit could strand
 		// the job in running.
 		ctx, cancel := context.WithTimeout(writeCtx, e.opts.DBTimeout)
-		claim, err := e.store.Claim(ctx, e.opts.ID)
+		claim, err := e.store.Claim(ctx, e.opts.ID, e.opts.Lease)
 		cancel()
 
 		switch {
@@ -141,8 +169,19 @@ func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {
 
 	log := e.log.With("job_id", c.Job.ID, "job_type", c.Job.Type, "claim_id", c.ClaimID, "attempt", c.Job.AttemptCount)
 	log.Info("job started")
+	runCtx, cancelRun := context.WithCancelCause(jobCtx)
+	defer cancelRun(nil)
+	e.mu.Lock()
+	e.inFlight[c.ClaimID] = &execution{cancel: cancelRun, renewed: time.Now()}
+	e.mu.Unlock()
+	// Removed only after the outcome is saved, so that saving is covered.
+	defer func() {
+		e.mu.Lock()
+		delete(e.inFlight, c.ClaimID)
+		e.mu.Unlock()
+	}()
 	start := time.Now()
-	outcome := e.execute(jobCtx, log, c.Job)
+	outcome := e.execute(runCtx, log, c.Job)
 	duration := time.Since(start)
 
 	if outcome.Status == jobs.StatusFailed {
@@ -163,6 +202,70 @@ func (e *Engine) process(jobCtx, writeCtx context.Context, c *jobs.Claim) {
 		log.Error("outcome not saved; job remains running", append(fields, "save_error", err)...)
 	default:
 		log.Info("job finished", fields...)
+	}
+}
+
+// heartbeat renews the leases of running jobs and recovers abandoned ones.
+func (e *Engine) heartbeat(ctx, stop context.Context) {
+	t := time.NewTicker(e.opts.Lease / 3)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		e.renew(ctx)
+		if stop.Err() == nil {
+			e.recover(ctx)
+		}
+	}
+}
+
+func (e *Engine) renew(ctx context.Context) {
+	e.mu.Lock()
+	ids := make([]string, 0, len(e.inFlight))
+	for id := range e.inFlight {
+		ids = append(ids, id)
+	}
+	e.mu.Unlock()
+	if len(ids) == 0 {
+		return
+	}
+	sent := time.Now()
+	callCtx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, e.opts.Lease/3))
+	owned, err := e.store.Renew(callCtx, ids, e.opts.Lease)
+	cancel()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err != nil {
+		e.log.Error("lease renewal failed", "error", err, "jobs", len(ids))
+	}
+	for _, id := range owned {
+		if x, ok := e.inFlight[id]; ok {
+			x.renewed = sent
+		}
+	}
+	for _, id := range ids {
+		x, ok := e.inFlight[id]
+		// Stop working on a job that is, or may soon be, owned by someone
+		// else: recovered already, or not renewed for two thirds of a lease.
+		if ok && ((err == nil && !slices.Contains(owned, id)) || time.Since(x.renewed) > e.opts.Lease*2/3) {
+			x.cancel(errLeaseLost)
+		}
+	}
+}
+
+func (e *Engine) recover(ctx context.Context) {
+	// Bounded so that a slow recovery cannot make renewals late.
+	callCtx, cancel := context.WithTimeout(ctx, min(e.opts.DBTimeout, e.opts.Lease/3))
+	defer cancel()
+	n, err := e.store.Recover(callCtx, 100)
+	if err != nil {
+		e.log.Error("lease recovery failed", "error", err)
+	} else if n > 0 {
+		e.log.Warn("recovered abandoned jobs", "count", n)
 	}
 }
 
@@ -202,6 +305,8 @@ func (e *Engine) execute(jobCtx context.Context, log *slog.Logger, job jobs.Job)
 			return failed(jobs.FailurePermanent, safe.Message)
 		case errors.Is(context.Cause(ctx), errJobTimeout):
 			return failed(jobs.FailureTimeout, "execution timeout exceeded")
+		case errors.Is(context.Cause(ctx), errLeaseLost):
+			return failed(jobs.FailureLeaseExpired, "lease lost during execution")
 		case errors.Is(context.Cause(ctx), errShutdown):
 			return failed(jobs.FailureShutdown, "interrupted by worker shutdown")
 		}

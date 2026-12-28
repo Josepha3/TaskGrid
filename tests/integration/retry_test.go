@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,5 +129,79 @@ func TestPerJobTimeoutDeadLetters(t *testing.T) {
 	j := await(t, s, slow, jobs.StatusDeadLettered)
 	if *j.FailureKind != jobs.FailureTimeout || *j.TimeoutSeconds != 1 {
 		t.Fatalf("%+v", j)
+	}
+}
+
+func TestHeartbeatKeepsLongJobsAlive(t *testing.T) {
+	s := openStore(t, newSchema(t))
+	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":900},"max_attempts":2}`).ID
+	for _, name := range []string{"a", "b"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		e := worker.New(s, handlers.Builtin(time.Second), slog.New(slog.NewTextHandler(io.Discard, nil)), worker.Options{
+			ID: name, Concurrency: 1, PollInterval: 20 * time.Millisecond, JobTimeout: 5 * time.Second,
+			ShutdownGrace: time.Second, FinalizeTimeout: time.Second, DBTimeout: 3 * time.Second,
+			MaxBackoff: time.Second, Lease: 300 * time.Millisecond,
+		})
+		go func() { done <- e.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+	}
+	// Three leases long, with a second worker ready to recover it.
+	if j := await(t, s, id, jobs.StatusSucceeded); j.AttemptCount != 1 {
+		t.Fatalf("%+v", j)
+	}
+}
+
+func TestRecoveryFencesTheOldOwner(t *testing.T) {
+	s := openStore(t, newSchema(t))
+	ctx := context.Background()
+	id := add(t, s, `{"type":"echo","payload":{},"max_attempts":2}`).ID
+	old, err := s.Claim(ctx, "old", time.Millisecond)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	// Concurrent recoverers release it exactly once.
+	var total atomic.Int64
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			n, err := s.Recover(ctx, 100)
+			if err != nil {
+				t.Error(err)
+			}
+			total.Add(n)
+		})
+	}
+	wg.Wait()
+	if total.Load() != 1 || len(failures(t, s, id)) != 1 {
+		t.Fatalf("recovered %d times", total.Load())
+	}
+	ok := jobs.Outcome{Status: jobs.StatusSucceeded}
+	if _, err := s.Finish(ctx, id, old.ClaimID, ok); !errors.Is(err, jobs.ErrClaimLost) {
+		t.Fatalf("stale owner before reclaim: %v", err)
+	}
+	fresh, err := s.Claim(ctx, "new", time.Minute)
+	if err != nil || fresh == nil {
+		t.Fatal(err)
+	}
+	if owned, err := s.Renew(ctx, []string{old.ClaimID, fresh.ClaimID}, time.Minute); err != nil || len(owned) != 1 || owned[0] != fresh.ClaimID {
+		t.Fatalf("renew: %v %v", owned, err)
+	}
+	if _, err := s.Finish(ctx, id, old.ClaimID, ok); !errors.Is(err, jobs.ErrClaimLost) {
+		t.Fatalf("stale owner after reclaim: %v", err)
+	}
+	// Losing the last attempt dead-letters the job.
+	s2 := add(t, s, `{"type":"echo","payload":{},"max_attempts":1}`).ID
+	if _, err := s.Claim(ctx, "old", time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := s.Recover(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(t, s, s2).Status; got != jobs.StatusDeadLettered {
+		t.Fatalf("status %s", got)
 	}
 }

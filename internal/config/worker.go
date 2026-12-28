@@ -20,6 +20,7 @@ type Worker struct {
 	MaxSleep         time.Duration
 	RetryBaseDelay   time.Duration
 	RetryMaxDelay    time.Duration
+	Lease            time.Duration
 	DBMaxConns       int32
 	DBConnectTimeout time.Duration
 }
@@ -61,6 +62,7 @@ func LoadWorker(getenv func(string) string) (Worker, error) {
 		MaxSleep:         dur("WORKER_MAX_SLEEP", 30*time.Second, time.Millisecond, time.Hour),
 		RetryBaseDelay:   dur("WORKER_RETRY_BASE_DELAY", time.Second, 10*time.Millisecond, time.Hour),
 		RetryMaxDelay:    dur("WORKER_RETRY_MAX_DELAY", 5*time.Minute, 10*time.Millisecond, 24*time.Hour),
+		Lease:            dur("WORKER_LEASE_DURATION", 30*time.Second, time.Second, time.Hour),
 		DBConnectTimeout: dur("DB_CONNECT_TIMEOUT", 3*time.Second, 100*time.Millisecond, time.Minute),
 	}
 	// Database calls are short, so slots can share a modest pool.
