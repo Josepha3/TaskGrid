@@ -113,3 +113,89 @@ permanent and succeed-on-second-try failures ended with exactly the expected
 Separately, PostgreSQL itself was stopped for 6 s and started again while three
 workers were processing 2,000 jobs of 50 ms. All workers stayed up, all 2,000
 jobs succeeded and no failed attempt was recorded. This was a manual, single run.
+
+## Local WSL2 Verification — December 29, 2026
+
+### Environment
+
+- Windows 11 / WSL2 Ubuntu
+- Intel Core Ultra 9 288V, 8 logical CPUs
+- Go 1.27.5
+- PostgreSQL 16.10
+- Docker Compose
+- synchronous_commit=on
+
+### Throughput
+
+| Workers x Slots | Jobs | Jobs/sec |
+|---|---:|---:|
+| 1 x 1 | 10,000 | 223 |
+| 1 x 2 | 10,000 | 562 |
+| 1 x 4 | 10,000 | 691 |
+| 1 x 8 | 10,000 | 971 |
+| 2 x 8 | 10,000 | 1,207 |
+| 4 x 8 | 10,000 | 1,341 |
+| 1 x 8 | 100,000 | 905 |
+| 4 x 8 | 100,000 | 1,240 |
+
+All 260,000 jobs succeeded across eight runs,
+with zero failures or duplicate executions.
+Peak measured speedup: 6.02x.
+
+### Backlog Scalability
+
+| Backlog | Median Claim Latency | Median Statistics Latency |
+|---|---:|---:|
+| 10,000 | 3.70 ms | 5.97 ms |
+| 100,000 | 3.25 ms | 12.91 ms |
+| 1,000,000 | 3.25 ms | 223.17 ms |
+
+Claim latency remained approximately constant across
+a 100x increase in backlog size.
+
+### End-to-End Latency
+
+At 200 jobs/sec with four worker processes and
+four slots per process:
+
+- p50: 4.5 ms
+- p95: 30.0 ms
+- p99: 55.1 ms
+- 4,000/4,000 jobs succeeded
+
+### HTTP Submission
+
+- 1 client: 443 requests/sec
+- 8 clients: 1,309 requests/sec
+- 32 clients: 1,547 requests/sec
+
+Each run submitted 20,000 requests and created
+exactly 10,000 unique job records.
+
+### Fault Tolerance
+
+| Scenario | Jobs | Lost |
+|---|---:|---:|
+| Control | 2,000 | 0 |
+| Worker crash (SIGKILL) | 2,000 | 0 |
+| Database outage (5 seconds) | 2,000 | 0 |
+| Retry and dead-letter mix | 2,000 | 0 |
+
+Seven jobs executed more than once after the worker
+crash, consistent with at-least-once delivery.
+
+### Verification
+
+- All 23 API verification checks passed.
+- Unit and integration tests passed.
+- Race detector reported no races.
+- Linter reported zero issues.
+- Dashboard and manual job scheduling verified.
+
+### Limitations
+
+These are synthetic, single-run benchmark results,
+not production performance guarantees. The million-job
+backlog benchmark measures claim scalability rather
+than a full million-job drain. Statistics queries
+remain a scalability bottleneck.
