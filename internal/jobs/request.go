@@ -42,6 +42,8 @@ type NewJob struct {
 	MaxAttempts int
 	// ScheduledAt is the earliest execution time; nil means immediately.
 	ScheduledAt *time.Time
+	// TimeoutSeconds shortens the worker timeout for this job; nil keeps it.
+	TimeoutSeconds *int
 }
 
 // ErrMalformedJSON means the body is not exactly one JSON object.
@@ -88,7 +90,7 @@ func ParseNewJob(body []byte) (NewJob, error) {
 
 	for name := range raw {
 		switch name {
-		case "type", "payload", "priority", "max_attempts", "scheduled_at":
+		case "type", "payload", "priority", "max_attempts", "scheduled_at", "timeout_seconds":
 		default:
 			add(name, "unknown field")
 		}
@@ -110,6 +112,11 @@ func ParseNewJob(body []byte) (NewJob, error) {
 
 	n.Priority = intField(raw, "priority", DefaultPriority, MinPriority, MaxPriority, add)
 	n.MaxAttempts = intField(raw, "max_attempts", DefaultMaxAttempts, MinMaxAttempts, MaxMaxAttempts, add)
+
+	if _, ok := raw["timeout_seconds"]; ok {
+		t := intField(raw, "timeout_seconds", 1, 1, 3600, add)
+		n.TimeoutSeconds = &t
+	}
 
 	if v, ok := raw["scheduled_at"]; ok {
 		var s *string
@@ -238,6 +245,9 @@ func (n NewJob) Fingerprint() []byte {
 	// Added only when present, so keys stored by Phase 1 still match.
 	if n.ScheduledAt != nil {
 		_, _ = fmt.Fprintf(h, "\x00scheduled_at=%d", n.ScheduledAt.UnixMicro())
+	}
+	if n.TimeoutSeconds != nil {
+		_, _ = fmt.Fprintf(h, "\x00timeout_seconds=%d", *n.TimeoutSeconds)
 	}
 	return h.Sum(nil)
 }

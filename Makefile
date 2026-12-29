@@ -2,7 +2,7 @@ SHELL := /bin/bash
 GOLANGCI_LINT_VERSION := v2.14.0
 WORKERS ?= 1
 
-.PHONY: env up down migrate test test-integration test-race lint build logs verify tools scale worker-logs bench vuln
+.PHONY: env up down migrate test test-integration test-race lint build logs verify tools scale worker-logs bench vuln demo e2e
 
 env:
 	@./scripts/init-env.sh
@@ -49,8 +49,19 @@ build:
 logs: env
 	docker compose logs -f --tail=100
 
+# Start the stack with demo mode on. The dashboard is at http://127.0.0.1:8080.
+demo: env
+	DEMO_ENABLED=true docker compose up -d --build --wait --scale worker=$(or $(filter-out 1,$(WORKERS)),3) api worker
+
+# Browser tests; needs E2E_DATABASE_URL (a throwaway database) and Node 22.
+e2e:
+	./scripts/e2e.sh
+
 verify:
 	./scripts/verify.sh
 
 tools:
 	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+
+.PHONY: test-all
+test-all: lint test-race

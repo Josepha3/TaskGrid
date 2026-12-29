@@ -114,6 +114,9 @@ func TestTransitions(t *testing.T) {
 			want := map[[2]Status]bool{
 				{StatusQueued, StatusRunning}: true, {StatusQueued, StatusCancelled}: true,
 				{StatusRunning, StatusSucceeded}: true, {StatusRunning, StatusFailed}: true,
+				{StatusRunning, StatusRetrying}: true, {StatusRunning, StatusDeadLettered}: true,
+				{StatusRetrying, StatusRunning}: true, {StatusRetrying, StatusCancelled}: true,
+				{StatusFailed, StatusQueued}: true, {StatusDeadLettered, StatusQueued}: true,
 			}[[2]Status{from, to}]
 			if got := CanTransition(from, to); got != want {
 				t.Errorf("%s -> %s = %v, want %v", from, to, got, want)

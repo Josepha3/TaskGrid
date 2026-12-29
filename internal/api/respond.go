@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"time"
 
 	"github.com/Josepha3/TaskGrid/internal/jobs"
@@ -84,6 +85,7 @@ func (s *server) middleware(next http.Handler) http.Handler {
 		id := rand.Text()
 		w.Header().Set("X-Request-ID", id)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		var routed *http.Request
 		ctx, cancel := context.WithTimeout(r.Context(), s.RequestTimeout)
 		defer cancel()
 
@@ -92,9 +94,19 @@ func (s *server) middleware(next http.Handler) http.Handler {
 				s.Logger.Error("panic", "request_id", id, "panic", p, "stack", string(debug.Stack()))
 				writeError(rec, http.StatusInternalServerError, "internal_error", "internal server error", nil)
 			}
+			// The mux pattern, not the path, keeps label values bounded.
+			route := "unmatched"
+			if routed != nil && routed.Pattern != "" && s.metrics != nil {
+				route = routed.Pattern
+			}
+			if s.metrics != nil {
+				s.metrics.requests.Add(1, route, strconv.Itoa(rec.status))
+				s.metrics.duration.Observe(time.Since(start).Seconds(), route)
+			}
 			s.Logger.Info("request", "request_id", id, "method", r.Method, "path", r.URL.Path,
 				"status", rec.status, "duration_ms", time.Since(start).Milliseconds())
 		}()
-		next.ServeHTTP(rec, r.WithContext(ctx))
+		routed = r.WithContext(ctx)
+		next.ServeHTTP(rec, routed)
 	})
 }

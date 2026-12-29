@@ -26,9 +26,37 @@ type fakeStore struct {
 	claims    atomic.Int64
 	claimErr  error
 	finishErr []error // returned in order before succeeding
+	renewErr  error
+	hang      bool // database calls block until their deadline
+	revoked   bool
 }
 
-func (f *fakeStore) Claim(context.Context, string) (*jobs.Claim, error) {
+func (f *fakeStore) Renew(ctx context.Context, ids []string, _ time.Duration) ([]string, error) {
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.renewErr != nil {
+		return nil, f.renewErr
+	}
+	if f.revoked {
+		return nil, nil
+	}
+	return ids, nil
+}
+
+func (f *fakeStore) ClaimOldest(ctx context.Context, w string, l time.Duration) (*jobs.Claim, error) {
+	return f.Claim(ctx, w, l)
+}
+
+func (f *fakeStore) Beat(context.Context, jobs.WorkerInfo, time.Duration) error { return nil }
+func (f *fakeStore) Deregister(context.Context, string) error                   { return nil }
+
+func (f *fakeStore) Recover(context.Context, int) (int64, error) { return 0, nil }
+
+func (f *fakeStore) Claim(context.Context, string, time.Duration) (*jobs.Claim, error) {
 	f.claims.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -43,16 +71,16 @@ func (f *fakeStore) Claim(context.Context, string) (*jobs.Claim, error) {
 	return &jobs.Claim{Job: j, ClaimID: "c"}, nil
 }
 
-func (f *fakeStore) Finish(_ context.Context, _, _ string, o jobs.Outcome) error {
+func (f *fakeStore) Finish(_ context.Context, _, _ string, o jobs.Outcome) (jobs.Status, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.finishErr) > 0 {
 		err := f.finishErr[0]
 		f.finishErr = f.finishErr[1:]
-		return err
+		return "", err
 	}
 	f.outcomes = append(f.outcomes, o)
-	return nil
+	return o.Status, nil
 }
 
 func (f *fakeStore) done() []jobs.Outcome {
@@ -60,6 +88,8 @@ func (f *fakeStore) done() []jobs.Outcome {
 	defer f.mu.Unlock()
 	return append([]jobs.Outcome(nil), f.outcomes...)
 }
+
+func discard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
 func options() Options {
 	return Options{ID: "w", Concurrency: 2, PollInterval: 100 * time.Millisecond, JobTimeout: time.Second,
@@ -69,7 +99,7 @@ func options() Options {
 func start(f *fakeStore, r *handlers.Registry, o Options) (stop func() error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- New(f, r, slog.New(slog.NewTextHandler(io.Discard, nil)), o).Run(ctx) }()
+	go func() { done <- New(f, r, discard(), o).Run(ctx) }()
 	return func() error { cancel(); return <-done }
 }
 
@@ -247,5 +277,52 @@ func TestSanitize(t *testing.T) {
 	}
 	if sanitize("  ") != "job failed" {
 		t.Error("blank message")
+	}
+}
+
+// A handler is cancelled when its lease is taken away, and also when the
+// database cannot be reached for long enough that it may have been.
+func TestLostLeaseCancelsHandler(t *testing.T) {
+	for name, f := range map[string]*fakeStore{
+		"revoked":     {revoked: true},
+		"unreachable": {renewErr: jobs.ErrUnavailable},
+	} {
+		f.queue = queued("hang")
+		r := handlers.NewRegistry()
+		r.Register("hang", func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		o := options()
+		o.JobTimeout, o.Lease = time.Minute, 150*time.Millisecond
+		stop := start(f, r, o)
+		waitFor(t, func() bool { return len(f.done()) == 1 })
+		_ = stop()
+		if got := f.done()[0]; got.Kind != jobs.FailureLeaseExpired {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+// Even with renewal hanging, the handler is cancelled before the lease expires.
+func TestHandlerCancelledBeforeLeaseExpiry(t *testing.T) {
+	for name, f := range map[string]*fakeStore{"failing": {renewErr: jobs.ErrUnavailable}, "hanging": {hang: true}} {
+		f.queue = queued("wait")
+		var ran atomic.Int64
+		r := handlers.NewRegistry()
+		r.Register("wait", func(ctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+			began := time.Now()
+			<-ctx.Done()
+			ran.Store(int64(time.Since(began)))
+			return nil, ctx.Err()
+		})
+		o := options()
+		o.JobTimeout, o.Lease = time.Minute, 1200*time.Millisecond
+		stop := start(f, r, o)
+		waitFor(t, func() bool { return ran.Load() > 0 })
+		_ = stop()
+		if d := time.Duration(ran.Load()); d >= o.Lease {
+			t.Errorf("%s: ran %v with a %v lease", name, d, o.Lease)
+		}
 	}
 }

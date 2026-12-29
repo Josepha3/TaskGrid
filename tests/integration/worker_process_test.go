@@ -118,7 +118,7 @@ func TestWorkerProcessGracefulShutdown(t *testing.T) {
 		status jobs.Status
 	}{
 		"finishes within grace": {"10s", jobs.StatusSucceeded},
-		"cancelled after grace": {"200ms", jobs.StatusFailed},
+		"cancelled after grace": {"200ms", jobs.StatusRetrying},
 	} {
 		id := add(t, s, `{"type":"sleep","payload":{"duration_ms":1500}}`).ID
 		p := startWorker(t, bin, dbURL, "WORKER_CONCURRENCY=1", "WORKER_SHUTDOWN_TIMEOUT="+tc.grace)
@@ -135,23 +135,30 @@ func TestWorkerProcessGracefulShutdown(t *testing.T) {
 	}
 }
 
-// Documents the Phase 2 limitation: nothing recovers a killed worker's job.
-func TestKilledWorkerLeavesJobRunning(t *testing.T) {
+// A killed worker's job is recovered and finished by another process.
+func TestKilledWorkerJobIsRecovered(t *testing.T) {
 	dbURL := newSchema(t)
 	s := openStore(t, dbURL)
 	bin := buildWorker(t)
-	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":5000}}`).ID
-	p := startWorker(t, bin, dbURL)
-	await(t, s, id, jobs.StatusRunning)
+	// The job outlasts the lease, so the replacement must renew it. A much
+	// shorter lease leaves too little time per renewal on a slow disk.
+	fast := []string{"WORKER_LEASE_DURATION=3s", "WORKER_RETRY_BASE_DELAY=50ms"}
+	id := add(t, s, `{"type":"sleep","payload":{"duration_ms":4000}}`).ID
+	p := startWorker(t, bin, dbURL, fast...)
+	first := await(t, s, id, jobs.StatusRunning)
 	if err := p.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	<-p.exited
-	replacement := startWorker(t, bin, dbURL)
-	other := add(t, s, `{"type":"echo","payload":{}}`).ID
-	await(t, s, other, jobs.StatusSucceeded)
-	replacement.stop(t)
-	if j := get(t, s, id); j.Status != jobs.StatusRunning || j.AttemptCount != 1 {
-		t.Fatalf("%s attempts=%d", j.Status, j.AttemptCount)
+
+	replacement := startWorker(t, bin, dbURL, fast...)
+	j := await(t, s, id, jobs.StatusSucceeded)
+	log := replacement.stop(t)
+	if j.AttemptCount != 2 || *j.WorkerID == *first.WorkerID {
+		t.Fatalf("attempts %d; failures %+v\n%s", j.AttemptCount, failures(t, s, id), log)
+	}
+	f := failures(t, s, id)
+	if len(f) != 1 || f[0].Kind != jobs.FailureLeaseExpired || *f[0].WorkerID != *first.WorkerID {
+		t.Fatalf("%+v", f)
 	}
 }

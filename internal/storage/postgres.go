@@ -77,19 +77,19 @@ func (s *Store) Ready(ctx context.Context) error {
 
 const columns = `id::text, type, payload, status, priority, attempt_count, max_attempts,
 	scheduled_at, created_at, updated_at, started_at, completed_at, last_error, idempotency_key,
-	worker_id, result`
+	worker_id, failure_kind, timeout_seconds, requeue_count, result`
 
 // listColumns leaves results out so that a page stays small.
 const listColumns = `id::text, type, payload, status, priority, attempt_count, max_attempts,
 	scheduled_at, created_at, updated_at, started_at, completed_at, last_error, idempotency_key,
-	worker_id, NULL::jsonb`
+	worker_id, failure_kind, timeout_seconds, requeue_count, NULL::jsonb`
 
 func scanJob(row pgx.Row, extra ...any) (jobs.Job, error) {
 	var j jobs.Job
 	dest := []any{
 		&j.ID, &j.Type, &j.Payload, &j.Status, &j.Priority, &j.AttemptCount, &j.MaxAttempts,
 		&j.ScheduledAt, &j.CreatedAt, &j.UpdatedAt, &j.StartedAt, &j.CompletedAt, &j.LastError, &j.IdempotencyKey,
-		&j.WorkerID, &j.Result,
+		&j.WorkerID, &j.FailureKind, &j.TimeoutSeconds, &j.RequeueCount, &j.Result,
 	}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return jobs.Job{}, err
@@ -114,11 +114,11 @@ func (s *Store) Create(ctx context.Context, n jobs.NewJob, key string) (job jobs
 	}
 
 	job, err = scanJob(s.pool.QueryRow(ctx, `
-		INSERT INTO jobs (type, payload, priority, max_attempts, idempotency_key, request_hash, scheduled_at)
-		VALUES ($1, $2, $3, $4, $5, $6, GREATEST(COALESCE($7::timestamptz, now()), now()))
+		INSERT INTO jobs (type, payload, priority, max_attempts, idempotency_key, request_hash, scheduled_at, timeout_seconds)
+		VALUES ($1, $2, $3, $4, $5, $6, GREATEST(COALESCE($7::timestamptz, now()), now()), $8)
 		ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
 		RETURNING `+columns,
-		n.Type, string(n.Payload), n.Priority, n.MaxAttempts, keyArg, hash, n.ScheduledAt))
+		n.Type, string(n.Payload), n.Priority, n.MaxAttempts, keyArg, hash, n.ScheduledAt, n.TimeoutSeconds))
 	if err == nil {
 		return job, true, nil
 	}
@@ -137,6 +137,27 @@ func (s *Store) Create(ctx context.Context, n jobs.NewJob, key string) (job jobs
 		return jobs.Job{}, false, jobs.ErrIdempotencyConflict
 	}
 	return job, false, nil
+}
+
+// QueueDepth counts jobs waiting to run, stopping at limit.
+func (s *Store) QueueDepth(ctx context.Context, limit int) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM
+		(SELECT 1 FROM jobs WHERE status IN ('queued','retrying') LIMIT $1) q`, limit).Scan(&n)
+	if err != nil {
+		return 0, classify(err)
+	}
+	return n, nil
+}
+
+// HasKey reports whether an idempotency key has been used.
+func (s *Store) HasKey(ctx context.Context, key string) (bool, error) {
+	var found bool
+	err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM jobs WHERE idempotency_key = $1)", key).Scan(&found)
+	if err != nil {
+		return false, classify(err)
+	}
+	return found, nil
 }
 
 // Get returns one job. id must already be a valid UUID.
@@ -201,15 +222,41 @@ func (s *Store) List(ctx context.Context, f jobs.ListFilter) (items []jobs.Job, 
 	return items, next, nil
 }
 
-// Cancel atomically moves a queued job to cancelled. The WHERE clause makes the
-// check and the write a single step, so only one concurrent caller can win.
-// When the job is in another state it is returned with ErrNotCancellable.
+// Cancel atomically moves a queued or retrying job to cancelled. The WHERE
+// clause makes the check and the write a single step, so it cannot race a
+// claim. When the job is in another state it is returned with
+// ErrNotCancellable.
 func (s *Store) Cancel(ctx context.Context, id string) (jobs.Job, error) {
-	j, err := scanJob(s.pool.QueryRow(ctx, `
-		UPDATE jobs SET status = $2, completed_at = now(), updated_at = now()
-		WHERE id = $1 AND status = $3
-		RETURNING `+columns,
-		id, string(jobs.StatusCancelled), string(jobs.StatusQueued)))
+	return s.transition(ctx, id, jobs.ErrNotCancellable, `
+		UPDATE jobs SET status = 'cancelled', completed_at = now(), updated_at = now()
+		WHERE id = $1 AND status IN ('queued','retrying')
+		RETURNING `+columns)
+}
+
+const requeueSet = `status = 'queued', attempt_count = 0, scheduled_at = now(), updated_at = now(),
+	started_at = NULL, completed_at = NULL, claim_id = NULL, worker_id = NULL,
+	last_error = NULL, failure_kind = NULL, requeue_count = requeue_count + 1`
+
+// Requeue gives a failed or dead-lettered job a fresh set of attempts.
+func (s *Store) Requeue(ctx context.Context, id string) (jobs.Job, error) {
+	return s.transition(ctx, id, jobs.ErrNotRetryable,
+		"UPDATE jobs SET "+requeueSet+" WHERE id = $1 AND status IN ('failed','dead_lettered') RETURNING "+columns)
+}
+
+// RequeueDeadLetters requeues up to limit dead-lettered jobs, optionally of one
+// type, and returns how many moved.
+func (s *Store) RequeueDeadLetters(ctx context.Context, jobType string, limit int) (int64, error) {
+	tag, err := s.pool.Exec(ctx, "UPDATE jobs SET "+requeueSet+`
+		WHERE id IN (SELECT id FROM jobs WHERE status = 'dead_lettered' AND ($1 = '' OR type = $1)
+			ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED)`, jobType, limit)
+	if err != nil {
+		return 0, classify(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (s *Store) transition(ctx context.Context, id string, refused error, query string) (jobs.Job, error) {
+	j, err := scanJob(s.pool.QueryRow(ctx, query, id))
 	if err == nil {
 		return j, nil
 	}
@@ -220,7 +267,24 @@ func (s *Store) Cancel(ctx context.Context, id string) (jobs.Job, error) {
 	if err != nil {
 		return jobs.Job{}, err
 	}
-	return current, jobs.ErrNotCancellable
+	return current, refused
+}
+
+// Failures returns a job's failed attempts, newest first, at most 100.
+func (s *Store) Failures(ctx context.Context, id string) ([]jobs.Failure, error) {
+	if _, err := s.Get(ctx, id); err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `SELECT attempt, kind, message, worker_id, failed_at
+		FROM job_failures WHERE job_id = $1 ORDER BY id DESC LIMIT 100`, id)
+	if err != nil {
+		return nil, classify(err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[jobs.Failure])
+	if err != nil {
+		return nil, classify(err)
+	}
+	return out, nil
 }
 
 // classify separates bad input and outages from programming errors.

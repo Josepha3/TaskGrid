@@ -30,7 +30,16 @@ func (f fakeStore) List(context.Context, jobs.ListFilter) ([]jobs.Job, *jobs.Cur
 func (f fakeStore) Cancel(context.Context, string) (jobs.Job, error) {
 	return jobs.Job{Status: jobs.StatusRunning}, f.err
 }
-func (f fakeStore) Ready(context.Context) error { return f.err }
+func (f fakeStore) Requeue(context.Context, string) (jobs.Job, error) {
+	return jobs.Job{}, f.err
+}
+func (f fakeStore) RequeueDeadLetters(context.Context, string, int) (int64, error) { return 0, f.err }
+func (f fakeStore) Failures(context.Context, string) ([]jobs.Failure, error)       { return nil, f.err }
+func (f fakeStore) QueueDepth(context.Context, int) (int, error)                   { return 0, f.err }
+func (f fakeStore) HasKey(context.Context, string) (bool, error)                   { return false, f.err }
+func (f fakeStore) Workers(context.Context) ([]jobs.WorkerInfo, error)             { return nil, f.err }
+func (f fakeStore) Stats(context.Context) (jobs.Stats, error)                      { return jobs.Stats{}, f.err }
+func (f fakeStore) Ready(context.Context) error                                    { return f.err }
 
 const id = "0b6f6a1e-9a0e-4c58-8a2e-0d0f3a1f2b3c"
 
@@ -55,6 +64,8 @@ func TestErrorResponses(t *testing.T) {
 		{"not found", "GET", "/api/v1/jobs/" + id, "", "", jobs.ErrNotFound, 404, "job_not_found"},
 		{"conflict", "POST", "/api/v1/jobs", valid, "application/json", jobs.ErrIdempotencyConflict, 409, "idempotency_conflict"},
 		{"not cancellable", "POST", "/api/v1/jobs/" + id + "/cancel", "", "", jobs.ErrNotCancellable, 409, "job_not_cancellable"},
+		{"not retryable", "POST", "/api/v1/jobs/" + id + "/retry", "", "", jobs.ErrNotRetryable, 409, "job_not_retryable"},
+		{"bad dead letter type", "POST", "/api/v1/dead-letters/retry?type=a%20b", "", "", nil, 400, "invalid_query"},
 		{"db down", "POST", "/api/v1/jobs", valid, "application/json", fmt.Errorf("%w: %w", jobs.ErrUnavailable, secret), 503, "service_unavailable"},
 		{"invalid data", "POST", "/api/v1/jobs", valid, "application/json", jobs.ErrInvalidData, 400, "invalid_data"},
 		{"internal", "GET", "/api/v1/jobs", "", "", secret, 500, "internal_error"},
@@ -93,7 +104,7 @@ func TestErrorResponses(t *testing.T) {
 }
 
 func TestPanicRecovery(t *testing.T) {
-	s := &server{Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RequestTimeout: time.Second}}
+	s := &server{Options: Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), RequestTimeout: time.Second}}
 	rec := httptest.NewRecorder()
 	s.middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })).
 		ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
